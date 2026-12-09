@@ -1,0 +1,22 @@
+[package]
+name = "seria"
+version = "1.0.0"
+description = "High-performance robotics & serial port debugging workbench"
+authors = ["seria"]
+edition = "2021"
+
+[lib]
+name = "seria_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = "4"
+thiserror = "2"
+crossbeam-channel = "0.5"
+regex = "1"

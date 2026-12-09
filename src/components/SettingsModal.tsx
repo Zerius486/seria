@@ -1,0 +1,569 @@
+import { useState } from "react";
+import { Download, Plus, Trash2, Upload, X } from "lucide-react";
+import { CustomSelect, type SelectOption } from "./ui/CustomSelect";
+import { Switch } from "./ui/Switch";
+import { useAppStore } from "../stores/useAppStore";
+import type {
+  ChecksumKind,
+  Endianness,
+  StructFieldType,
+  TimebaseMode,
+} from "../types/telemetry";
+
+type SettingsTab = "protocol" | "timebase" | "channels" | "profile";
+
+const FIELD_TYPES: SelectOption[] = [
+  { value: "u8", label: "u8" },
+  { value: "i8", label: "i8" },
+  { value: "u16", label: "u16" },
+  { value: "i16", label: "i16" },
+  { value: "u32", label: "u32" },
+  { value: "i32", label: "i32" },
+  { value: "f32", label: "f32" },
+];
+
+const ENDIAN_OPTIONS: SelectOption[] = [
+  { value: "le", label: "LE" },
+  { value: "be", label: "BE" },
+];
+
+const CHECKSUM_OPTIONS: SelectOption[] = [
+  { value: "none", label: "无校验" },
+  { value: "sum8", label: "SUM8" },
+  { value: "xor8", label: "XOR8" },
+  { value: "crc8", label: "CRC8" },
+  { value: "crc16_modbus", label: "CRC16-Modbus" },
+  { value: "crc16_ccitt", label: "CRC16-CCITT" },
+  { value: "crc32", label: "CRC32" },
+];
+
+const TIMEBASE_OPTIONS: SelectOption[] = [
+  { value: "fixed_rate", label: "固定采样率 (推荐控制环)", description: "按采样率均分步进，消除 USB 分包阶梯抖动" },
+  { value: "host_time", label: "主机到达时间", description: "适合非周期事件或不定频日志" },
+  { value: "channel", label: "指定通道时间戳 (ms)", description: "直接使用 MCU 上传的时间戳通道" },
+];
+
+export function SettingsModal() {
+  const open = useAppStore((s) => s.settingsOpen);
+  const setOpen = useAppStore((s) => s.setSettingsOpen);
+
+  const timebaseMode = useAppStore((s) => s.timebaseMode);
+  const sampleRateHz = useAppStore((s) => s.sampleRateHz);
+  const timestampChannel = useAppStore((s) => s.timestampChannel);
+  const autoReconnect = useAppStore((s) => s.autoReconnect);
+  const regexPattern = useAppStore((s) => s.regexPattern);
+  const structSchema = useAppStore((s) => s.structSchema);
+  const estopPayload = useAppStore((s) => s.estopPayload);
+  const estopMode = useAppStore((s) => s.estopMode);
+  const setTimebaseConfig = useAppStore((s) => s.setTimebaseConfig);
+
+  const channelCount = useAppStore((s) => s.channelCount);
+  const channelAliases = useAppStore((s) => s.channelAliases);
+  const setChannelAlias = useAppStore((s) => s.setChannelAlias);
+  const derivedChannels = useAppStore((s) => s.derivedChannels);
+  const upsertDerivedChannel = useAppStore((s) => s.upsertDerivedChannel);
+  const removeDerivedChannel = useAppStore((s) => s.removeDerivedChannel);
+
+  const exportWorkspaceJson = useAppStore((s) => s.exportWorkspaceJson);
+  const importWorkspaceJson = useAppStore((s) => s.importWorkspaceJson);
+  const saveExport = useAppStore((s) => s.saveExport);
+
+  const [tab, setTab] = useState<SettingsTab>("protocol");
+  const [importMsg, setImportMsg] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const updateField = (idx: number, patch: Partial<typeof structSchema.fields[number]>) => {
+    const next = structSchema.fields.map((f, i) => (i === idx ? { ...f, ...patch } : f));
+    setTimebaseConfig({ structSchema: { ...structSchema, fields: next } });
+  };
+
+  const addStructField = () => {
+    setTimebaseConfig({
+      structSchema: {
+        ...structSchema,
+        fields: [
+          ...structSchema.fields,
+          {
+            name: `ch${structSchema.fields.length}`,
+            dataType: "i16",
+            endian: "le",
+            scale: 1.0,
+          },
+        ],
+      },
+    });
+  };
+
+  const removeStructField = (idx: number) => {
+    setTimebaseConfig({
+      structSchema: {
+        ...structSchema,
+        fields: structSchema.fields.filter((_, i) => i !== idx),
+      },
+    });
+  };
+
+  const addDerived = () => {
+    for (let id = 0; id < 4; id++) {
+      if (!derivedChannels.some((d) => d.id === id)) {
+        upsertDerivedChannel({
+          id,
+          enabled: true,
+          label: `V${id}`,
+          op: "diff",
+          chA: 0,
+          chB: 1,
+          chC: 2,
+        });
+        return;
+      }
+    }
+  };
+
+  const handleExportProfile = async () => {
+    const json = exportWorkspaceJson();
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    await saveExport(`seria_profile_${ts}.seria.json`, json);
+  };
+
+  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const ok = importWorkspaceJson(String(reader.result || ""));
+      setImportMsg(ok ? "工程配置已导入并应用" : "配置文件格式无效");
+    };
+    reader.readAsText(file);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) setOpen(false);
+      }}
+    >
+      <div className="w-full max-w-2xl max-h-[84vh] flex flex-col rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] overflow-hidden text-xs">
+        <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+          <div className="flex items-center gap-3">
+            <span className="text-sm font-semibold text-[var(--text-primary)]">
+              工作区与协议配置
+            </span>
+            <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+              {(
+                [
+                  { id: "protocol", label: "协议拆包" },
+                  { id: "timebase", label: "时基与连接" },
+                  { id: "channels", label: "通道与派生" },
+                  { id: "profile", label: "工程档案" },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setTab(t.id)}
+                  className="px-2.5 py-1 rounded-[4px] cursor-pointer transition"
+                  style={{
+                    backgroundColor: tab === t.id ? "var(--bg-elevated)" : "transparent",
+                    color: tab === t.id ? "var(--text-primary)" : "var(--text-muted)",
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setOpen(false)}
+            className="p-1 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+          {tab === "protocol" && (
+            <div className="space-y-4">
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
+                <div className="font-medium text-[var(--text-primary)]">
+                  Regex KV 正则提取模板
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  留空则自动提取行内所有数字；若需按键值对匹配，可填如{" "}
+                  <code className="font-terminal">[a-zA-Z_]+=(-?\d+(?:\.\d+)?)</code>
+                </div>
+                <input
+                  type="text"
+                  value={regexPattern}
+                  onChange={(e) => setTimebaseConfig({ regexPattern: e.target.value })}
+                  placeholder="可选自定义正则表达式 (重连生效)"
+                  className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-xs outline-none focus:border-[var(--border-strong)]"
+                />
+              </div>
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-medium text-[var(--text-primary)]">
+                      Custom Struct 自定义二进制帧结构
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      按顺序定义帧头 + 字段类型 + 缩放系数 + 末尾校验 (重连生效)
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addStructField}
+                    className="h-7 inline-flex items-center gap-1 px-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>添加字段</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">
+                      帧头 HEX (空格分隔)
+                    </label>
+                    <input
+                      type="text"
+                      value={structSchema.headerHex}
+                      onChange={(e) =>
+                        setTimebaseConfig({
+                          structSchema: { ...structSchema, headerHex: e.target.value },
+                        })
+                      }
+                      className="w-full px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-xs outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">
+                      帧尾校验方式
+                    </label>
+                    <CustomSelect
+                      value={structSchema.checksum}
+                      options={CHECKSUM_OPTIONS}
+                      onChange={(v) =>
+                        setTimebaseConfig({
+                          structSchema: { ...structSchema, checksum: v as ChecksumKind },
+                        })
+                      }
+                      className="w-full"
+                      menuWidthClass="w-48"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  {structSchema.fields.map((f, idx) => (
+                    <div key={idx} className="flex items-center gap-1.5">
+                      <span className="w-9 font-num text-[11px] text-[var(--text-muted)]">
+                        CH{idx}
+                      </span>
+                      <input
+                        type="text"
+                        value={f.name}
+                        onChange={(e) => updateField(idx, { name: e.target.value })}
+                        className="flex-1 min-w-0 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs outline-none"
+                      />
+                      <CustomSelect
+                        value={f.dataType}
+                        options={FIELD_TYPES}
+                        onChange={(v) => updateField(idx, { dataType: v as StructFieldType })}
+                        className="w-20"
+                        menuWidthClass="w-24"
+                      />
+                      <CustomSelect
+                        value={f.endian}
+                        options={ENDIAN_OPTIONS}
+                        onChange={(v) => updateField(idx, { endian: v as Endianness })}
+                        className="w-16"
+                        menuWidthClass="w-20"
+                      />
+                      <input
+                        type="number"
+                        step="any"
+                        value={f.scale}
+                        onChange={(e) =>
+                          updateField(idx, { scale: Number(e.target.value) || 1 })
+                        }
+                        title="缩放系数"
+                        className="w-20 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeStructField(idx)}
+                        className="p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "timebase" && (
+            <div className="space-y-3">
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-3">
+                <div className="font-medium text-[var(--text-primary)]">
+                  X 轴时间基准模式
+                </div>
+                <CustomSelect
+                  value={timebaseMode}
+                  options={TIMEBASE_OPTIONS}
+                  onChange={(v) => setTimebaseConfig({ timebaseMode: v as TimebaseMode })}
+                  className="w-full"
+                  menuWidthClass="w-80"
+                />
+
+                {timebaseMode === "fixed_rate" && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-secondary)]">
+                      标称采样率 (Hz)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={20000}
+                      value={sampleRateHz}
+                      onChange={(e) =>
+                        setTimebaseConfig({
+                          sampleRateHz: Math.max(1, Number(e.target.value) || 1000),
+                        })
+                      }
+                      className="w-28 px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                    />
+                  </div>
+                )}
+
+                {timebaseMode === "channel" && (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[var(--text-secondary)]">
+                      时间戳来源通道索引 (CH)
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={15}
+                      value={timestampChannel}
+                      onChange={(e) =>
+                        setTimebaseConfig({
+                          timestampChannel: Math.max(0, Number(e.target.value) || 0),
+                        })
+                      }
+                      className="w-28 px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between">
+                <div>
+                  <div className="font-medium text-[var(--text-primary)]">
+                    USB 硬件指纹热插拔自动重连
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    烧录重启导致 ttyACM0 → ttyACM1 跳变时自动按 VID/PID/SN 恢复连接
+                  </div>
+                </div>
+                <Switch
+                  checked={autoReconnect}
+                  onChange={(v) => setTimebaseConfig({ autoReconnect: v })}
+                />
+              </div>
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
+                <div className="font-medium text-[var(--text-primary)]">
+                  自定义 E-STOP 急停下发指令
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setTimebaseConfig({
+                        estopMode: estopMode === "text" ? "hex" : "text",
+                      })
+                    }
+                    className="px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] font-num uppercase cursor-pointer"
+                  >
+                    {estopMode}
+                  </button>
+                  <input
+                    type="text"
+                    value={estopPayload}
+                    onChange={(e) => setTimebaseConfig({ estopPayload: e.target.value })}
+                    className="flex-1 px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-xs outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "channels" && (
+            <div className="space-y-4">
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
+                <div className="font-medium text-[var(--text-primary)]">
+                  物理通道显示别名 (可选)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {Array.from({ length: channelCount }, (_, i) => (
+                    <div key={i} className="flex items-center gap-1.5">
+                      <span className="w-8 font-num text-[11px] text-[var(--text-muted)]">
+                        CH{i}
+                      </span>
+                      <input
+                        type="text"
+                        value={channelAliases[i] ?? ""}
+                        onChange={(e) => setChannelAlias(i, e.target.value)}
+                        placeholder={`CH${i}`}
+                        className="flex-1 min-w-0 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs outline-none"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-medium text-[var(--text-primary)]">
+                      虚拟派生通道 (V0 ~ V3)
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      免改下位机固件，实时计算差值 A-B、数值微分 dA/dt 或三轴矢量模长
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addDerived}
+                    disabled={derivedChannels.length >= 4}
+                    className="h-7 inline-flex items-center gap-1 px-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>新增派生</span>
+                  </button>
+                </div>
+
+                {derivedChannels.map((d) => (
+                  <div
+                    key={d.id}
+                    className="flex flex-wrap items-center gap-1.5 p-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)]"
+                  >
+                    <Switch
+                      checked={d.enabled}
+                      onChange={(en) => upsertDerivedChannel({ ...d, enabled: en })}
+                    />
+                    <input
+                      type="text"
+                      value={d.label}
+                      onChange={(e) => upsertDerivedChannel({ ...d, label: e.target.value })}
+                      className="w-20 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs outline-none"
+                    />
+                    <select
+                      value={d.op}
+                      onChange={(e) =>
+                        upsertDerivedChannel({
+                          ...d,
+                          op: e.target.value as typeof d.op,
+                        })
+                      }
+                      className="px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs outline-none"
+                    >
+                      <option value="diff">A - B (差值)</option>
+                      <option value="deriv">d/dt(A) (微分)</option>
+                      <option value="norm3">√(A²+B²+C²) (模长)</option>
+                    </select>
+                    <input
+                      type="number"
+                      min={0}
+                      max={15}
+                      value={d.chA}
+                      onChange={(e) => upsertDerivedChannel({ ...d, chA: Number(e.target.value) || 0 })}
+                      className="w-12 px-1.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs"
+                      title="通道 A"
+                    />
+                    {d.op !== "deriv" && (
+                      <input
+                        type="number"
+                        min={0}
+                        max={15}
+                        value={d.chB}
+                        onChange={(e) => upsertDerivedChannel({ ...d, chB: Number(e.target.value) || 0 })}
+                        className="w-12 px-1.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs"
+                        title="通道 B"
+                      />
+                    )}
+                    {d.op === "norm3" && (
+                      <input
+                        type="number"
+                        min={0}
+                        max={15}
+                        value={d.chC}
+                        onChange={(e) => upsertDerivedChannel({ ...d, chC: Number(e.target.value) || 0 })}
+                        className="w-12 px-1.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs"
+                        title="通道 C"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => removeDerivedChannel(d.id)}
+                      className="ml-auto p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {tab === "profile" && (
+            <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-3">
+              <div className="font-medium text-[var(--text-primary)]">
+                工程配置文件 (.seria.json)
+              </div>
+              <div className="text-[11px] text-[var(--text-muted)]">
+                导出当前画布布局、协议设置、通道别名、自定义指令与滑块，便于按不同硬件项目归档或分享。
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleExportProfile()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer"
+                  style={{
+                    backgroundColor: "var(--primary)",
+                    color: "var(--primary-fg)",
+                  }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>导出 .seria.json</span>
+                </button>
+
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-medium cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>导入配置</span>
+                  <input
+                    type="file"
+                    accept=".json,.seria.json"
+                    onChange={handleImportFile}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+              {importMsg && (
+                <div className="text-[11px] text-[var(--success)]">{importMsg}</div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

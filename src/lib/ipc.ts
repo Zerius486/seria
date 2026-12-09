@@ -1,0 +1,96 @@
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type {
+  ChecksumKind,
+  ConnectConfig,
+  PortInfo,
+  TelemetryEvent,
+} from "../types/telemetry";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export async function listPorts(): Promise<PortInfo[]> {
+  return invoke<PortInfo[]>("list_ports");
+}
+
+export async function connectPort(
+  config: ConnectConfig,
+  onEvent: (event: TelemetryEvent) => void
+): Promise<void> {
+  const channel = new Channel<TelemetryEvent>();
+  channel.onmessage = onEvent;
+  await invoke("connect_port", {
+    config,
+    onEvent: channel,
+  });
+}
+
+export async function disconnectPort(): Promise<void> {
+  await invoke("disconnect_port");
+}
+
+export async function setMetricsChannels(
+  refChannel: number,
+  actualChannel: number
+): Promise<void> {
+  await invoke("set_metrics_channels", {
+    refChannel,
+    actualChannel,
+  });
+}
+
+export async function setFftConfig(
+  enabled: boolean,
+  channel: number,
+  windowSize: number
+): Promise<void> {
+  await invoke("set_fft_config", {
+    enabled,
+    channel,
+    windowSize,
+  });
+}
+
+export async function setHexCapture(enabled: boolean): Promise<void> {
+  await invoke("set_hex_capture", { enabled });
+}
+
+export async function setControlSignals(
+  dtr?: boolean,
+  rts?: boolean
+): Promise<void> {
+  await invoke("set_control_signals", { dtr, rts });
+}
+
+export async function sendPayload(
+  payload: string,
+  mode: "text" | "hex",
+  lineEnding: "lf" | "crlf" | "none",
+  checksum: ChecksumKind
+): Promise<void> {
+  await invoke("send_payload", {
+    payload,
+    mode,
+    lineEnding,
+    checksum,
+  });
+}
+
+export async function triggerEstop(
+  payload?: string,
+  mode?: "text" | "hex"
+): Promise<void> {
+  await invoke("trigger_estop", { payload, mode });
+}
+
+export async function sendCommand(payload: string): Promise<void> {
+  await invoke("send_command", { payload });
+}
+
+export async function saveExportFile(
+  filename: string,
+  content: string
+): Promise<string> {
+  return invoke<string>("save_export_file", { filename, content });
+}

@@ -1,5 +1,6 @@
 use crate::error::AppError;
 use crate::protocol::checksum::ChecksumKind;
+use crate::recorder::{export_mcap_to_csv as do_export_mcap_to_csv, RecordMarker, RecordStartConfig, RecordingStatus, RecordingSummary};
 use crate::serial::ports::PortInfo;
 use crate::serial::{ConnectConfig, SessionManager, TelemetryEvent};
 use std::path::PathBuf;
@@ -101,4 +102,41 @@ pub fn save_export_file(filename: String, content: String) -> Result<String, App
     let full_path = base_dir.join(safe_name);
     std::fs::write(&full_path, content.as_bytes())?;
     Ok(full_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn reset_metrics(state: State<'_, SessionManager>) -> Result<(), AppError> {
+    state.reset_metrics()
+}
+
+#[tauri::command]
+pub fn start_recording(
+    config: RecordStartConfig,
+    state: State<'_, SessionManager>,
+) -> Result<RecordingStatus, AppError> {
+    state.recorder.start(config)
+}
+
+#[tauri::command]
+pub fn stop_recording(state: State<'_, SessionManager>) -> Result<RecordingSummary, AppError> {
+    state.recorder.stop()
+}
+
+#[tauri::command]
+pub fn add_record_marker(
+    label: String,
+    note: String,
+    state: State<'_, SessionManager>,
+) -> Result<RecordMarker, AppError> {
+    state.recorder.add_marker(label, note)
+}
+
+#[tauri::command]
+pub fn get_recording_status(state: State<'_, SessionManager>) -> Result<RecordingStatus, AppError> {
+    state.recorder.status()
+}
+
+#[tauri::command]
+pub fn export_mcap_to_csv(mcap_path: String) -> Result<String, AppError> {
+    do_export_mcap_to_csv(&mcap_path, None)
 }

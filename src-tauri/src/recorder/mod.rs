@@ -1,0 +1,1007 @@
+use crate::error::AppError;
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use mcap::records::{MessageHeader, Metadata};
+use mcap::{MessageStream, Writer};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File};
+use std::io::BufWriter;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const RECORD_CHANNEL_CAP: usize = 8192;
+const MAX_GAP_SEGMENTS: usize = 256;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelMetaInfo {
+    pub index: usize,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub unit: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordStartConfig {
+    #[serde(default)]
+    pub output_dir: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub source_kind: String,
+    pub endpoint: String,
+    pub protocol: String,
+    pub timebase_mode: String,
+    pub nominal_rate_hz: f32,
+    #[serde(default)]
+    pub channels: Vec<ChannelMetaInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GapSegment {
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub duration_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureQuality {
+    pub total_frames: u64,
+    pub decoder_dropped_frames: u64,
+    pub recorder_dropped_frames: u64,
+    pub actual_rate_hz: f64,
+    pub dt_mean_ms: f64,
+    pub dt_max_ms: f64,
+    pub dt_jitter_std_ms: f64,
+    pub gap_segments: Vec<GapSegment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordMarker {
+    pub t_ms: f64,
+    pub label: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingStatus {
+    pub active: bool,
+    pub session_dir: Option<String>,
+    pub mcap_path: Option<String>,
+    pub frames: u64,
+    pub markers: u64,
+    pub dropped: u64,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordingSummary {
+    pub session_dir: String,
+    pub mcap_path: String,
+    pub meta_path: String,
+    pub frames: u64,
+    pub duration_ms: f64,
+    pub markers: usize,
+    pub quality: CaptureQuality,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionManifest {
+    schema_version: String,
+    created_utc: String,
+    source: SourceMeta,
+    channels: Vec<ChannelMetaInfo>,
+    quality: CaptureQuality,
+    markers: Vec<RecordMarker>,
+    summary: ManifestSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SourceMeta {
+    source_kind: String,
+    endpoint: String,
+    protocol: String,
+    timebase_mode: String,
+    nominal_rate_hz: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestSummary {
+    frames: u64,
+    duration_ms: f64,
+    mcap_file: String,
+}
+
+enum RecordMsg {
+    Frame {
+        t_ms: f64,
+        seq: u32,
+        values: Vec<f32>,
+    },
+    Marker {
+        label: String,
+        note: String,
+    },
+    Stop {
+        decoder_dropped: u64,
+    },
+}
+
+#[derive(Clone, Default)]
+pub struct RecorderTap {
+    active: Arc<AtomicBool>,
+    tx: Arc<Mutex<Option<Sender<RecordMsg>>>>,
+    frames: Arc<AtomicU64>,
+    markers: Arc<AtomicU64>,
+    dropped: Arc<AtomicU64>,
+    decoder_dropped: Arc<AtomicU64>,
+}
+
+impl RecorderTap {
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    pub fn push_frame(&self, t_ms: f64, seq: u32, values: Vec<f32>) {
+        if !self.is_active() {
+            return;
+        }
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(sender) = guard.as_ref() {
+            match sender.try_send(RecordMsg::Frame { t_ms, seq, values }) {
+                Ok(()) => {
+                    self.frames.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
+    pub fn set_decoder_dropped(&self, count: u64) {
+        self.decoder_dropped.store(count, Ordering::Relaxed);
+    }
+
+    pub fn decoder_dropped(&self) -> u64 {
+        self.decoder_dropped.load(Ordering::Relaxed)
+    }
+}
+
+struct ActiveRecorder {
+    session_dir: PathBuf,
+    mcap_path: PathBuf,
+    started_at: Instant,
+    tx: Sender<RecordMsg>,
+    handle: Option<JoinHandle<Result<RecordingSummary, AppError>>>,
+}
+
+#[derive(Default)]
+pub struct RecorderManager {
+    tap: RecorderTap,
+    active: Mutex<Option<ActiveRecorder>>,
+}
+
+impl RecorderManager {
+    pub fn tap(&self) -> RecorderTap {
+        self.tap.clone()
+    }
+
+    pub fn start(&self, config: RecordStartConfig) -> Result<RecordingStatus, AppError> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Message("Recorder lock poisoned".into()))?;
+        if guard.is_some() {
+            return Err(AppError::Message("录制已在进行中".into()));
+        }
+
+        let (date_str, time_str, iso_utc) = utc_now_parts();
+        let base_dir = resolve_sessions_base_dir(config.output_dir.as_deref());
+        let day_dir = base_dir.join(&date_str);
+        fs::create_dir_all(&day_dir)?;
+
+        let label_suffix = config
+            .label
+            .as_deref()
+            .map(sanitize_label)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("_{s}"))
+            .unwrap_or_default();
+
+        let session_dir = unique_session_dir(&day_dir, &format!("run_{time_str}{label_suffix}"))?;
+        let mcap_path = session_dir.join("recording.mcap");
+        let meta_path = session_dir.join("meta.json");
+
+        let file = File::create(&mcap_path)?;
+        let (tx, rx) = bounded::<RecordMsg>(RECORD_CHANNEL_CAP);
+
+        self.tap.frames.store(0, Ordering::SeqCst);
+        self.tap.markers.store(0, Ordering::SeqCst);
+        self.tap.dropped.store(0, Ordering::SeqCst);
+        self.tap.decoder_dropped.store(0, Ordering::SeqCst);
+
+        if let Ok(mut tx_guard) = self.tap.tx.lock() {
+            *tx_guard = Some(tx.clone());
+        }
+        self.tap.active.store(true, Ordering::SeqCst);
+
+        let tap_dropped = self.tap.dropped.clone();
+        let tap_markers = self.tap.markers.clone();
+        let session_dir_c = session_dir.clone();
+        let mcap_path_c = mcap_path.clone();
+
+        let handle = thread::Builder::new()
+            .name("seria-recorder".into())
+            .spawn(move || {
+                run_recorder_worker(
+                    rx,
+                    file,
+                    config,
+                    iso_utc,
+                    session_dir_c,
+                    mcap_path_c,
+                    meta_path,
+                    tap_dropped,
+                    tap_markers,
+                )
+            })
+            .map_err(AppError::Io)?;
+
+        *guard = Some(ActiveRecorder {
+            session_dir: session_dir.clone(),
+            mcap_path: mcap_path.clone(),
+            started_at: Instant::now(),
+            tx,
+            handle: Some(handle),
+        });
+
+        Ok(RecordingStatus {
+            active: true,
+            session_dir: Some(session_dir.to_string_lossy().into_owned()),
+            mcap_path: Some(mcap_path.to_string_lossy().into_owned()),
+            frames: 0,
+            markers: 0,
+            dropped: 0,
+            elapsed_ms: 0,
+        })
+    }
+
+    pub fn add_marker(&self, label: String, note: String) -> Result<RecordMarker, AppError> {
+        let guard = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Message("Recorder lock poisoned".into()))?;
+        let rec = guard
+            .as_ref()
+            .ok_or_else(|| AppError::Message("当前未在录制".into()))?;
+
+        let clean_label = if label.trim().is_empty() {
+            "marker".to_string()
+        } else {
+            label.trim().to_string()
+        };
+        let elapsed_ms = rec.started_at.elapsed().as_secs_f64() * 1000.0;
+
+        rec.tx
+            .send(RecordMsg::Marker {
+                label: clean_label.clone(),
+                note: note.clone(),
+            })
+            .map_err(|_| AppError::Message("录制线程已退出".into()))?;
+
+        Ok(RecordMarker {
+            t_ms: elapsed_ms,
+            label: clean_label,
+            note,
+        })
+    }
+
+    pub fn status(&self) -> Result<RecordingStatus, AppError> {
+        let guard = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Message("Recorder lock poisoned".into()))?;
+        if let Some(rec) = guard.as_ref() {
+            Ok(RecordingStatus {
+                active: true,
+                session_dir: Some(rec.session_dir.to_string_lossy().into_owned()),
+                mcap_path: Some(rec.mcap_path.to_string_lossy().into_owned()),
+                frames: self.tap.frames.load(Ordering::Relaxed),
+                markers: self.tap.markers.load(Ordering::Relaxed),
+                dropped: self.tap.dropped.load(Ordering::Relaxed),
+                elapsed_ms: rec.started_at.elapsed().as_millis() as u64,
+            })
+        } else {
+            Ok(RecordingStatus::default())
+        }
+    }
+
+    pub fn stop(&self) -> Result<RecordingSummary, AppError> {
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Message("Recorder lock poisoned".into()))?;
+
+        self.tap.active.store(false, Ordering::SeqCst);
+        if let Ok(mut tx_guard) = self.tap.tx.lock() {
+            *tx_guard = None;
+        }
+
+        let mut rec = guard
+            .take()
+            .ok_or_else(|| AppError::Message("当前没有正在进行的录制".into()))?;
+
+        let dec_dropped = self.tap.decoder_dropped();
+        let _ = rec.tx.send(RecordMsg::Stop {
+            decoder_dropped: dec_dropped,
+        });
+
+        if let Some(handle) = rec.handle.take() {
+            match handle.join() {
+                Ok(res) => res,
+                Err(_) => Err(AppError::Message("录制后台线程异常终止".into())),
+            }
+        } else {
+            Err(AppError::Message("录制句柄不可用".into()))
+        }
+    }
+
+    pub fn stop_if_active(&self) -> Option<RecordingSummary> {
+        let is_active = self.active.lock().map(|g| g.is_some()).unwrap_or(false);
+        if !is_active {
+            return None;
+        }
+        self.stop().ok()
+    }
+}
+
+struct CaptureQualityTracker {
+    expected_dt_ms: f64,
+    total_frames: u64,
+    first_t_ms: Option<f64>,
+    last_t_ms: Option<f64>,
+    dt_count: u64,
+    dt_mean_ms: f64,
+    dt_m2: f64,
+    dt_max_ms: f64,
+    gap_segments: Vec<GapSegment>,
+}
+
+impl CaptureQualityTracker {
+    fn new(nominal_rate_hz: f32) -> Self {
+        let expected_dt_ms = 1000.0 / (nominal_rate_hz.max(1.0) as f64);
+        Self {
+            expected_dt_ms,
+            total_frames: 0,
+            first_t_ms: None,
+            last_t_ms: None,
+            dt_count: 0,
+            dt_mean_ms: 0.0,
+            dt_m2: 0.0,
+            dt_max_ms: 0.0,
+            gap_segments: Vec::new(),
+        }
+    }
+
+    fn observe(&mut self, t_ms: f64) {
+        self.total_frames += 1;
+        if self.first_t_ms.is_none() {
+            self.first_t_ms = Some(t_ms);
+        }
+        if let Some(prev) = self.last_t_ms {
+            let dt = (t_ms - prev).max(0.0);
+            self.dt_count += 1;
+            let delta = dt - self.dt_mean_ms;
+            self.dt_mean_ms += delta / self.dt_count as f64;
+            let delta2 = dt - self.dt_mean_ms;
+            self.dt_m2 += delta * delta2;
+            if dt > self.dt_max_ms {
+                self.dt_max_ms = dt;
+            }
+            if dt > self.expected_dt_ms * 2.5 && self.gap_segments.len() < MAX_GAP_SEGMENTS {
+                self.gap_segments.push(GapSegment {
+                    start_ms: prev,
+                    end_ms: t_ms,
+                    duration_ms: dt,
+                });
+            }
+        }
+        self.last_t_ms = Some(t_ms);
+    }
+
+    fn duration_ms(&self) -> f64 {
+        match (self.first_t_ms, self.last_t_ms) {
+            (Some(a), Some(b)) if b >= a => b - a,
+            _ => 0.0,
+        }
+    }
+
+    fn finalize(self, decoder_dropped: u64, recorder_dropped: u64) -> CaptureQuality {
+        let dur_ms = self.duration_ms();
+        let actual_rate_hz = if dur_ms > 1.0 && self.total_frames > 1 {
+            ((self.total_frames - 1) as f64) / (dur_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let std_ms = if self.dt_count > 1 {
+            (self.dt_m2 / (self.dt_count - 1) as f64).sqrt()
+        } else {
+            0.0
+        };
+
+        CaptureQuality {
+            total_frames: self.total_frames,
+            decoder_dropped_frames: decoder_dropped,
+            recorder_dropped_frames: recorder_dropped,
+            actual_rate_hz,
+            dt_mean_ms: self.dt_mean_ms,
+            dt_max_ms: self.dt_max_ms,
+            dt_jitter_std_ms: std_ms,
+            gap_segments: self.gap_segments,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_recorder_worker(
+    rx: Receiver<RecordMsg>,
+    file: File,
+    config: RecordStartConfig,
+    iso_utc: String,
+    session_dir: PathBuf,
+    mcap_path: PathBuf,
+    meta_path: PathBuf,
+    tap_dropped: Arc<AtomicU64>,
+    tap_markers: Arc<AtomicU64>,
+) -> Result<RecordingSummary, AppError> {
+    let mut writer = Writer::new(BufWriter::new(file))
+        .map_err(|e| AppError::Message(format!("MCAP 初始化失败: {e}")))?;
+
+    let telemetry_schema_json = build_telemetry_schema(&config.channels);
+    let telemetry_schema_id = writer
+        .add_schema(
+            "seria.TelemetryFrame",
+            "jsonschema",
+            telemetry_schema_json.as_bytes(),
+        )
+        .map_err(|e| AppError::Message(format!("写入 MCAP schema 失败: {e}")))?;
+
+    let marker_schema_json = r#"{"type":"object","properties":{"t_ms":{"type":"number"},"label":{"type":"string"},"note":{"type":"string"}},"required":["t_ms","label","note"]}"#;
+    let marker_schema_id = writer
+        .add_schema(
+            "seria.MarkerEvent",
+            "jsonschema",
+            marker_schema_json.as_bytes(),
+        )
+        .map_err(|e| AppError::Message(format!("写入 Marker schema 失败: {e}")))?;
+
+    let telemetry_ch_id = writer
+        .add_channel(telemetry_schema_id, "/seria/telemetry", "json", &BTreeMap::new())
+        .map_err(|e| AppError::Message(format!("添加 MCAP 通道失败: {e}")))?;
+
+    let marker_ch_id = writer
+        .add_channel(marker_schema_id, "/seria/markers", "json", &BTreeMap::new())
+        .map_err(|e| AppError::Message(format!("添加 Marker 通道失败: {e}")))?;
+
+    let alias_keys: Vec<Option<String>> = build_unique_alias_keys(&config.channels);
+
+    let mut tracker = CaptureQualityTracker::new(config.nominal_rate_hz);
+    let mut markers_list: Vec<RecordMarker> = Vec::new();
+    let mut marker_seq = 0u32;
+    let mut last_t_ms = 0.0f64;
+    let mut last_ns = 0u64;
+    let mut decoder_dropped = 0u64;
+
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            RecordMsg::Frame { t_ms, seq, values } => {
+                let clean_t = if t_ms.is_finite() && t_ms >= 0.0 {
+                    t_ms
+                } else {
+                    last_t_ms
+                };
+                last_t_ms = clean_t;
+                tracker.observe(clean_t);
+
+                let raw_ns = (clean_t * 1_000_000.0).round() as u64;
+                let log_ns = raw_ns.max(last_ns);
+                last_ns = log_ns;
+
+                let payload = encode_frame_json(clean_t, seq, &values, &alias_keys);
+                let header = MessageHeader {
+                    channel_id: telemetry_ch_id,
+                    sequence: seq,
+                    log_time: log_ns,
+                    publish_time: log_ns,
+                };
+                if let Err(e) = writer.write_to_known_channel(&header, payload.as_bytes()) {
+                    return Err(AppError::Message(format!("MCAP 写入帧失败: {e}")));
+                }
+            }
+            RecordMsg::Marker { label, note } => {
+                let marker = RecordMarker {
+                    t_ms: last_t_ms,
+                    label,
+                    note,
+                };
+                let payload = serde_json::to_string(&marker)
+                    .map_err(|e| AppError::Message(format!("Marker 序列化失败: {e}")))?;
+                let log_ns = ((last_t_ms.max(0.0) * 1_000_000.0).round() as u64).max(last_ns);
+                last_ns = log_ns;
+                marker_seq += 1;
+                let header = MessageHeader {
+                    channel_id: marker_ch_id,
+                    sequence: marker_seq,
+                    log_time: log_ns,
+                    publish_time: log_ns,
+                };
+                writer
+                    .write_to_known_channel(&header, payload.as_bytes())
+                    .map_err(|e| AppError::Message(format!("写入 Marker 失败: {e}")))?;
+                markers_list.push(marker);
+                tap_markers.fetch_add(1, Ordering::Relaxed);
+            }
+            RecordMsg::Stop {
+                decoder_dropped: dd,
+            } => {
+                decoder_dropped = dd;
+                break;
+            }
+        }
+    }
+
+    let duration_ms = tracker.duration_ms();
+    let rec_dropped = tap_dropped.load(Ordering::Relaxed);
+    let quality = tracker.finalize(decoder_dropped, rec_dropped);
+
+    let source_meta = SourceMeta {
+        source_kind: config.source_kind,
+        endpoint: config.endpoint,
+        protocol: config.protocol,
+        timebase_mode: config.timebase_mode,
+        nominal_rate_hz: config.nominal_rate_hz,
+    };
+
+    let manifest = SessionManifest {
+        schema_version: "1.0".to_string(),
+        created_utc: iso_utc,
+        source: source_meta,
+        channels: config.channels,
+        quality: quality.clone(),
+        markers: markers_list.clone(),
+        summary: ManifestSummary {
+            frames: quality.total_frames,
+            duration_ms,
+            mcap_file: "recording.mcap".to_string(),
+        },
+    };
+
+    let mut md_fields = BTreeMap::new();
+    md_fields.insert("schemaVersion".to_string(), manifest.schema_version.clone());
+    md_fields.insert(
+        "source".to_string(),
+        serde_json::to_string(&manifest.source).unwrap_or_default(),
+    );
+    md_fields.insert(
+        "channels".to_string(),
+        serde_json::to_string(&manifest.channels).unwrap_or_default(),
+    );
+    md_fields.insert(
+        "quality".to_string(),
+        serde_json::to_string(&manifest.quality).unwrap_or_default(),
+    );
+    md_fields.insert(
+        "markers".to_string(),
+        serde_json::to_string(&manifest.markers).unwrap_or_default(),
+    );
+
+    writer
+        .write_metadata(&Metadata {
+            name: "seria.session".to_string(),
+            metadata: md_fields,
+        })
+        .map_err(|e| AppError::Message(format!("写入 MCAP 元数据失败: {e}")))?;
+
+    writer
+        .finish()
+        .map_err(|e| AppError::Message(format!("关闭 MCAP 索引失败: {e}")))?;
+
+    let meta_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| AppError::Message(format!("meta.json 序列化失败: {e}")))?;
+    fs::write(&meta_path, meta_json.as_bytes())?;
+
+    Ok(RecordingSummary {
+        session_dir: session_dir.to_string_lossy().into_owned(),
+        mcap_path: mcap_path.to_string_lossy().into_owned(),
+        meta_path: meta_path.to_string_lossy().into_owned(),
+        frames: quality.total_frames,
+        duration_ms,
+        markers: markers_list.len(),
+        quality,
+    })
+}
+
+fn build_telemetry_schema(channels: &[ChannelMetaInfo]) -> String {
+    let mut props = Map::new();
+    props.insert("t_ms".into(), serde_json::json!({ "type": "number" }));
+    props.insert("seq".into(), serde_json::json!({ "type": "integer" }));
+    props.insert(
+        "ch".into(),
+        serde_json::json!({ "type": "array", "items": { "type": "number" } }),
+    );
+    for i in 0..16 {
+        props.insert(format!("ch{i}"), serde_json::json!({ "type": "number" }));
+    }
+    for key in build_unique_alias_keys(channels).into_iter().flatten() {
+        props.insert(key, serde_json::json!({ "type": "number" }));
+    }
+
+    serde_json::json!({
+        "type": "object",
+        "properties": props,
+        "required": ["t_ms", "seq", "ch"]
+    })
+    .to_string()
+}
+
+fn build_unique_alias_keys(channels: &[ChannelMetaInfo]) -> Vec<Option<String>> {
+    let mut used: HashSet<String> = ["t_ms", "seq", "ch"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for i in 0..16 {
+        used.insert(format!("ch{i}"));
+    }
+
+    let mut result = vec![None; 16];
+    for ch in channels {
+        if ch.index >= 16 {
+            continue;
+        }
+        let clean = sanitize_identifier(&ch.alias);
+        if !clean.is_empty() && !used.contains(&clean) {
+            used.insert(clean.clone());
+            result[ch.index] = Some(clean);
+        }
+    }
+    result
+}
+
+fn encode_frame_json(
+    t_ms: f64,
+    seq: u32,
+    values: &[f32],
+    alias_keys: &[Option<String>],
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(256);
+    let _ = write!(out, r#"{{"t_ms":{t_ms:.4},"seq":{seq},"ch":["#);
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if v.is_finite() {
+            let _ = write!(out, "{v}");
+        } else {
+            out.push('0');
+        }
+    }
+    out.push(']');
+    for (i, v) in values.iter().enumerate() {
+        let val = if v.is_finite() { *v } else { 0.0 };
+        let _ = write!(out, r#","ch{i}":{val}"#);
+        if let Some(Some(alias)) = alias_keys.get(i) {
+            let _ = write!(out, r#","{alias}":{val}"#);
+        }
+    }
+    out.push('}');
+    out
+}
+
+pub fn export_mcap_to_csv(mcap_path: &str, out_path: Option<&Path>) -> Result<String, AppError> {
+    let mcap_file = Path::new(mcap_path);
+    if !mcap_file.exists() {
+        return Err(AppError::Message(format!("找不到录包文件: {mcap_path}")));
+    }
+
+    let bytes = fs::read(mcap_file)?;
+    let meta_channels: Vec<ChannelMetaInfo> = mcap_file
+        .parent()
+        .map(|p| p.join("meta.json"))
+        .filter(|p| p.exists())
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<SessionManifest>(&raw).ok())
+        .map(|m| m.channels)
+        .unwrap_or_default();
+
+    let mut rows: Vec<(f64, Vec<f64>)> = Vec::new();
+    let mut max_ch = 0usize;
+
+    let stream = MessageStream::new(&bytes)
+        .map_err(|e| AppError::Message(format!("MCAP 解析失败: {e}")))?;
+
+    for msg_res in stream {
+        let msg = msg_res.map_err(|e| AppError::Message(format!("MCAP 读取记录失败: {e}")))?;
+        if msg.channel.topic != "/seria/telemetry" {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_slice::<Value>(&msg.data) {
+            let t_ms = val.get("t_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if let Some(arr) = val.get("ch").and_then(|v| v.as_array()) {
+                let vals: Vec<f64> = arr.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
+                if vals.len() > max_ch {
+                    max_ch = vals.len();
+                }
+                rows.push((t_ms, vals));
+            }
+        }
+    }
+
+    if max_ch == 0 {
+        max_ch = meta_channels.len().max(1);
+    }
+
+    let target_path = if let Some(p) = out_path {
+        p.to_path_buf()
+    } else {
+        let dl_dir = default_downloads_dir();
+        fs::create_dir_all(&dl_dir)?;
+        let stem = mcap_file
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("seria_recording");
+        dl_dir.join(format!("{stem}.csv"))
+    };
+
+    let mut out = File::create(&target_path)?;
+    use std::io::Write;
+    let mut bw = BufWriter::new(&mut out);
+
+    write!(bw, "time_s")?;
+    for i in 0..max_ch {
+        let meta = meta_channels.iter().find(|c| c.index == i);
+        let name = meta
+            .map(|c| c.alias.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("CH{i}"));
+        let unit = meta.map(|c| c.unit.trim()).unwrap_or("");
+        if unit.is_empty() {
+            write!(bw, ",{}", escape_csv(&name))?;
+        } else {
+            write!(bw, ",{}", escape_csv(&format!("{name} ({unit})")))?;
+        }
+    }
+    writeln!(bw)?;
+
+    let t0 = rows.first().map(|(t, _)| *t).unwrap_or(0.0);
+    for (t_ms, vals) in rows {
+        write!(bw, "{:.6}", (t_ms - t0) / 1000.0)?;
+        for i in 0..max_ch {
+            let v = vals.get(i).copied().unwrap_or(0.0);
+            write!(bw, ",{v:.6}")?;
+        }
+        writeln!(bw)?;
+    }
+    bw.flush()?;
+
+    Ok(target_path.to_string_lossy().into_owned())
+}
+
+fn escape_csv(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn default_downloads_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|h| h.join("Downloads"))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_sessions_base_dir(custom: Option<&str>) -> PathBuf {
+    if let Some(raw) = custom.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = raw.strip_prefix("~/") {
+            if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+        return PathBuf::from(raw);
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|h| h.join("SeriaSessions"))
+        .unwrap_or_else(|| PathBuf::from("SeriaSessions"))
+}
+
+fn unique_session_dir(parent: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    let first = parent.join(base_name);
+    if !first.exists() {
+        fs::create_dir_all(&first)?;
+        return Ok(first);
+    }
+    for suffix in 2..1000 {
+        let cand = parent.join(format!("{base_name}_{suffix}"));
+        if !cand.exists() {
+            fs::create_dir_all(&cand)?;
+            return Ok(cand);
+        }
+    }
+    Err(AppError::Message("无法创建唯一录包目录".into()))
+}
+
+fn sanitize_label(input: &str) -> String {
+    input
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect()
+}
+
+fn sanitize_identifier(input: &str) -> String {
+    let mut s: String = input
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    s.trim_matches('_').to_string()
+}
+
+/// Pure-std UTC date/time formatter using Howard Hinnant's civil-from-days algorithm.
+fn utc_now_parts() -> (String, String, String) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+
+    let date_str = format!("{y:04}-{m:02}-{d:02}");
+    let time_str = format!("{hour:02}{min:02}{sec:02}");
+    let iso_utc = format!("{date_str}T{hour:02}:{min:02}:{sec:02}Z");
+    (date_str, time_str, iso_utc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcap_round_trip_and_csv_export() {
+        let tmp = std::env::temp_dir().join(format!(
+            "seria_rec_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mgr = RecorderManager::default();
+        let tap = mgr.tap();
+        let status = mgr
+            .start(RecordStartConfig {
+                output_dir: Some(tmp.to_string_lossy().into_owned()),
+                label: Some("unit test".into()),
+                source_kind: "mock".into(),
+                endpoint: "MOCK://demo".into(),
+                protocol: "just_float".into(),
+                timebase_mode: "fixed_rate".into(),
+                nominal_rate_hz: 1000.0,
+                channels: vec![
+                    ChannelMetaInfo {
+                        index: 0,
+                        alias: "ref_vel".into(),
+                        unit: "rad/s".into(),
+                    },
+                    ChannelMetaInfo {
+                        index: 1,
+                        alias: "act_vel".into(),
+                        unit: "rad/s".into(),
+                    },
+                ],
+            })
+            .unwrap();
+        assert!(status.active);
+
+        let mut t = 0.0f64;
+        for seq in 0..200u32 {
+            if seq == 100 {
+                mgr.add_marker("step_up".into(), "amp=10".into()).unwrap();
+                t += 15.0; // intentional gap > 2.5ms
+            } else if seq > 0 {
+                t += 1.0;
+            }
+            tap.push_frame(t, seq, vec![10.0, (seq as f32) * 0.05]);
+            if seq == 50 {
+                mgr.add_marker("mid".into(), "".into()).unwrap();
+            }
+        }
+        // Give worker a moment to drain bounded channel before stop
+        thread::sleep(std::time::Duration::from_millis(40));
+
+        let summary = mgr.stop().unwrap();
+        assert_eq!(summary.frames, 200);
+        assert_eq!(summary.markers, 2);
+        assert!(
+            !summary.quality.gap_segments.is_empty(),
+            "expected gap segment to be recorded"
+        );
+
+        let bytes = fs::read(&summary.mcap_path).unwrap();
+        let stream = MessageStream::new(&bytes).unwrap();
+        let mut telemetry_count = 0usize;
+        let mut marker_count = 0usize;
+        for msg in stream {
+            let m = msg.unwrap();
+            if m.channel.topic == "/seria/telemetry" {
+                telemetry_count += 1;
+            } else if m.channel.topic == "/seria/markers" {
+                marker_count += 1;
+            }
+        }
+        assert_eq!(telemetry_count, 200);
+        assert_eq!(marker_count, 2);
+
+        let csv_out = tmp.join("exported.csv");
+        let csv_path = export_mcap_to_csv(&summary.mcap_path, Some(&csv_out)).unwrap();
+        let csv_text = fs::read_to_string(csv_path).unwrap();
+        let lines: Vec<&str> = csv_text.lines().collect();
+        assert_eq!(lines.len(), 201);
+        assert_eq!(lines[0], "time_s,ref_vel (rad/s),act_vel (rad/s)");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

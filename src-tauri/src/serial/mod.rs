@@ -7,10 +7,11 @@ use crate::error::AppError;
 use crate::protocol::checksum::{append_checksum, parse_hex_bytes, ChecksumKind};
 use crate::protocol::custom_struct::StructSchema;
 use crate::protocol::{FrameDecoder, StreamProtocol};
+use crate::recorder::{RecorderManager, RecorderTap};
 use mock::{MockMode, MockPlant};
 use ports::PortInfo;
 use serde::{Deserialize, Serialize};
-use serialport::SerialPortType;
+use serialport::{DataBits, FlowControl, Parity, SerialPortType, StopBits};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{
@@ -39,12 +40,36 @@ fn default_true() -> bool {
     true
 }
 
+fn default_data_bits() -> u8 {
+    8
+}
+
+fn default_parity() -> String {
+    "none".to_string()
+}
+
+fn default_stop_bits() -> u8 {
+    1
+}
+
+fn default_flow_control() -> String {
+    "none".to_string()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectConfig {
     pub source_kind: String, // "serial" | "udp" | "tcp_server" | "tcp_client" | "mock"
     pub endpoint: String,
     pub baud_rate: u32,
+    #[serde(default = "default_data_bits")]
+    pub data_bits: u8,
+    #[serde(default = "default_parity")]
+    pub parity: String,
+    #[serde(default = "default_stop_bits")]
+    pub stop_bits: u8,
+    #[serde(default = "default_flow_control")]
+    pub flow_control: String,
     pub protocol: StreamProtocol,
     #[serde(default = "default_timebase_mode")]
     pub timebase_mode: String, // "fixed_rate" | "host_time" | "channel"
@@ -199,6 +224,7 @@ pub struct SessionManager {
     fft_config: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
     hex_capture: Arc<AtomicBool>,
+    pub recorder: RecorderManager,
 }
 
 impl Default for SessionManager {
@@ -210,6 +236,7 @@ impl Default for SessionManager {
             fft_config: Arc::new(Mutex::new(FftConfig::default())),
             fft_dirty: Arc::new(AtomicBool::new(false)),
             hex_capture: Arc::new(AtomicBool::new(false)),
+            recorder: RecorderManager::default(),
         }
     }
 }
@@ -260,6 +287,11 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn reset_metrics(&self) -> Result<(), AppError> {
+        self.analytics_dirty.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     pub fn set_control_signals(&self, dtr: Option<bool>, rts: Option<bool>) -> Result<(), AppError> {
         let guard = self
             .active
@@ -272,6 +304,7 @@ impl SessionManager {
     }
 
     pub fn disconnect(&self) -> Result<(), AppError> {
+        let _ = self.recorder.stop_if_active();
         let mut guard = self
             .active
             .lock()
@@ -299,6 +332,7 @@ impl SessionManager {
         let fft_cfg = self.fft_config.clone();
         let fft_dirty = self.fft_dirty.clone();
         let hex_cap = self.hex_capture.clone();
+        let rec_tap = self.recorder.tap();
 
         let (tx_sink, handle) = match config.source_kind.as_str() {
             "mock" => {
@@ -319,6 +353,7 @@ impl SessionManager {
                             fft_cfg,
                             fft_dirty,
                             hex_cap,
+                            rec_tap,
                             on_event,
                         );
                     })
@@ -349,6 +384,7 @@ impl SessionManager {
                             fft_cfg,
                             fft_dirty,
                             hex_cap,
+                            rec_tap,
                             on_event,
                         );
                     })
@@ -382,6 +418,7 @@ impl SessionManager {
                             fft_cfg,
                             fft_dirty,
                             hex_cap,
+                            rec_tap,
                             on_event,
                         );
                     })
@@ -410,6 +447,7 @@ impl SessionManager {
                             fft_cfg,
                             fft_dirty,
                             hex_cap,
+                            rec_tap,
                             on_event,
                         );
                     })
@@ -418,9 +456,7 @@ impl SessionManager {
             }
             _ => {
                 let usb_fingerprint = find_usb_fingerprint(&config.endpoint);
-                let port = serialport::new(&config.endpoint, config.baud_rate)
-                    .timeout(Duration::from_millis(4))
-                    .open()
+                let port = open_configured_serial(&config.endpoint, &config)
                     .map_err(|e| AppError::from_serial_error(&config.endpoint, e))?;
                 let rx_port = port
                     .try_clone()
@@ -442,6 +478,7 @@ impl SessionManager {
                             fft_cfg,
                             fft_dirty,
                             hex_cap,
+                            rec_tap,
                             on_event,
                         );
                     })
@@ -578,14 +615,62 @@ fn find_matching_port(preferred_name: &str, fp: Option<&UsbFingerprint>) -> Opti
         .map(|p| p.port_name)
 }
 
+fn parse_data_bits(bits: u8) -> DataBits {
+    match bits {
+        7 => DataBits::Seven,
+        _ => DataBits::Eight,
+    }
+}
+
+fn parse_parity(parity: &str) -> Parity {
+    match parity.to_ascii_lowercase().as_str() {
+        "odd" => Parity::Odd,
+        "even" => Parity::Even,
+        _ => Parity::None,
+    }
+}
+
+fn parse_stop_bits(bits: u8) -> StopBits {
+    match bits {
+        2 => StopBits::Two,
+        _ => StopBits::One,
+    }
+}
+
+fn parse_flow_control(fc: &str) -> FlowControl {
+    match fc.to_ascii_lowercase().as_str() {
+        "hardware" | "rts_cts" => FlowControl::Hardware,
+        "software" | "xon_xoff" => FlowControl::Software,
+        _ => FlowControl::None,
+    }
+}
+
+fn open_configured_serial(
+    port_name: &str,
+    config: &ConnectConfig,
+) -> Result<Box<dyn serialport::SerialPort>, serialport::Error> {
+    serialport::new(port_name, config.baud_rate)
+        .data_bits(parse_data_bits(config.data_bits))
+        .parity(parse_parity(&config.parity))
+        .stop_bits(parse_stop_bits(config.stop_bits))
+        .flow_control(parse_flow_control(&config.flow_control))
+        .timeout(Duration::from_millis(4))
+        .open()
+}
+
 struct StreamPipeline {
     decoder: FrameDecoder,
     analytics: ControlAnalytics,
     fft: FftAnalyzer,
+    recorder_tap: RecorderTap,
     timebase_mode: String,
     sample_rate_hz: f32,
     timestamp_channel: usize,
     fixed_time_ms: f64,
+    last_raw_ch_ts: Option<f64>,
+    ch_ts_wrap_offset: f64,
+    last_emitted_t_ms: Option<f64>,
+    frame_seq: u32,
     batch_t: Vec<f64>,
     batch_ch: Vec<Vec<f32>>,
     detected_channels: usize,
@@ -603,7 +688,7 @@ struct StreamPipeline {
 }
 
 impl StreamPipeline {
-    fn new(config: &ConnectConfig, initial_channels: usize) -> Self {
+    fn new(config: &ConnectConfig, initial_channels: usize, recorder_tap: RecorderTap) -> Self {
         Self {
             decoder: FrameDecoder::new(
                 config.protocol,
@@ -612,10 +697,15 @@ impl StreamPipeline {
             ),
             analytics: ControlAnalytics::new(2000, 5.0),
             fft: FftAnalyzer::new(),
+            recorder_tap,
             timebase_mode: config.timebase_mode.clone(),
             sample_rate_hz: config.sample_rate_hz.max(1.0),
             timestamp_channel: config.timestamp_channel.min(MAX_STREAM_CHANNELS - 1),
             fixed_time_ms: 0.0,
+            last_raw_ch_ts: None,
+            ch_ts_wrap_offset: 0.0,
+            last_emitted_t_ms: None,
+            frame_seq: 0,
             batch_t: Vec::with_capacity(64),
             batch_ch: vec![Vec::with_capacity(64); MAX_STREAM_CHANNELS],
             detected_channels: initial_channels.clamp(1, MAX_STREAM_CHANNELS),
@@ -631,6 +721,30 @@ impl StreamPipeline {
             frame_rate_hz: 0.0,
             rx_bytes_per_sec: 0.0,
         }
+    }
+
+    fn resolve_channel_time_ms(&mut self, raw: f64, dt_ms: f64) -> f64 {
+        if !raw.is_finite() {
+            return self.last_emitted_t_ms.map(|v| v + dt_ms).unwrap_or(0.0);
+        }
+        if let Some(prev) = self.last_raw_ch_ts {
+            if raw < prev {
+                if prev > 60_000.0 && prev <= 65_536.0 && raw < 5_000.0 {
+                    self.ch_ts_wrap_offset += 65_536.0;
+                } else if prev > 4_000_000_000.0 && raw < 100_000_000.0 {
+                    self.ch_ts_wrap_offset += 4_294_967_296.0;
+                }
+            }
+        }
+        self.last_raw_ch_ts = Some(raw);
+        let mut candidate = raw + self.ch_ts_wrap_offset;
+        if let Some(prev_out) = self.last_emitted_t_ms {
+            if candidate < prev_out {
+                candidate = prev_out + dt_ms;
+            }
+        }
+        self.last_emitted_t_ms = Some(candidate);
+        candidate
     }
 
     fn ingest_bytes(
@@ -660,6 +774,7 @@ impl StreamPipeline {
         let dt_s = 1.0 / self.sample_rate_hz;
         let dt_ms = 1000.0 / self.sample_rate_hz as f64;
         let fcount = frames.len().max(1) as f64;
+        let rec_active = self.recorder_tap.is_active();
 
         for (i, frame) in frames.into_iter().enumerate() {
             let n = frame.len().min(MAX_STREAM_CHANNELS);
@@ -675,17 +790,27 @@ impl StreamPipeline {
 
             let t_ms = match self.timebase_mode.as_str() {
                 "host_time" => base_ms + (i as f64 / fcount),
-                "channel" => frame
-                    .get(self.timestamp_channel)
-                    .copied()
-                    .map(|v| v as f64)
-                    .unwrap_or(self.fixed_time_ms),
+                "channel" => {
+                    if let Some(&raw_ts) = frame.get(self.timestamp_channel) {
+                        self.resolve_channel_time_ms(raw_ts as f64, dt_ms)
+                    } else {
+                        let cur = self.fixed_time_ms;
+                        self.fixed_time_ms += dt_ms;
+                        cur
+                    }
+                }
                 _ => {
                     let cur = self.fixed_time_ms;
                     self.fixed_time_ms += dt_ms;
                     cur
                 }
             };
+
+            if rec_active {
+                self.recorder_tap
+                    .push_frame(t_ms, self.frame_seq, frame[..n].to_vec());
+            }
+            self.frame_seq = self.frame_seq.wrapping_add(1);
 
             self.batch_t.push(t_ms);
             for (ch_idx, buf) in self
@@ -762,13 +887,18 @@ impl StreamPipeline {
                 v.clear();
             }
 
+            let dropped = self.decoder.dropped_frames();
+            if self.recorder_tap.is_active() {
+                self.recorder_tap.set_decoder_dropped(dropped);
+            }
+
             let _ = on_event.send(TelemetryEvent::Batch {
                 timestamps_ms: send_t,
                 channel_count: self.detected_channels,
                 channels: send_ch,
                 metrics: self.cached_metrics.clone(),
                 frame_rate_hz: self.frame_rate_hz,
-                dropped_frames: self.decoder.dropped_frames(),
+                dropped_frames: dropped,
                 rx_bytes_per_sec: self.rx_bytes_per_sec,
             });
             self.last_flush = Instant::now();
@@ -786,10 +916,11 @@ fn run_mock_loop(
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
+    rec_tap: RecorderTap,
     on_event: Channel<TelemetryEvent>,
 ) {
     let mut plant = MockPlant::new(mode);
-    let mut pipeline = StreamPipeline::new(&config, 6);
+    let mut pipeline = StreamPipeline::new(&config, 6, rec_tap);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -842,9 +973,10 @@ fn run_udp_loop(
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
+    rec_tap: RecorderTap,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -906,9 +1038,10 @@ fn run_tcp_server_loop(
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
+    rec_tap: RecorderTap,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -992,9 +1125,10 @@ fn run_tcp_client_loop(
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
+    rec_tap: RecorderTap,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1046,9 +1180,10 @@ fn run_serial_loop(
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
+    rec_tap: RecorderTap,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1094,10 +1229,7 @@ fn run_serial_loop(
                 let mut reconnected = false;
                 while !stop_flag.load(Ordering::Relaxed) {
                     if let Some(matched) = find_matching_port(&active_name, usb_fp.as_ref()) {
-                        if let Ok(new_port) = serialport::new(&matched, config.baud_rate)
-                            .timeout(Duration::from_millis(4))
-                            .open()
-                        {
+                        if let Ok(new_port) = open_configured_serial(&matched, &config) {
                             if let Ok(new_rx) = new_port.try_clone() {
                                 if let Ok(mut guard) = tx_slot.lock() {
                                     *guard = Some(new_port);
@@ -1185,5 +1317,46 @@ mod tests {
 
         let txt = build_tx_bytes("ping", "text", "crlf", ChecksumKind::None).unwrap();
         assert_eq!(txt, b"ping\r\n");
+    }
+
+    #[test]
+    fn serial_config_parsing_works() {
+        assert_eq!(parse_data_bits(7), DataBits::Seven);
+        assert_eq!(parse_data_bits(8), DataBits::Eight);
+        assert_eq!(parse_parity("odd"), Parity::Odd);
+        assert_eq!(parse_parity("even"), Parity::Even);
+        assert_eq!(parse_parity("none"), Parity::None);
+        assert_eq!(parse_stop_bits(2), StopBits::Two);
+        assert_eq!(parse_stop_bits(1), StopBits::One);
+        assert_eq!(parse_flow_control("hardware"), FlowControl::Hardware);
+        assert_eq!(parse_flow_control("software"), FlowControl::Software);
+        assert_eq!(parse_flow_control("none"), FlowControl::None);
+    }
+
+    #[test]
+    fn channel_timebase_unwraps_u16_wraparound() {
+        let cfg = ConnectConfig {
+            source_kind: "mock".into(),
+            endpoint: "MOCK://demo-6ch-1khz".into(),
+            baud_rate: 921600,
+            data_bits: 8,
+            parity: "none".into(),
+            stop_bits: 1,
+            flow_control: "none".into(),
+            protocol: StreamProtocol::JustFloat,
+            timebase_mode: "channel".into(),
+            sample_rate_hz: 1000.0,
+            timestamp_channel: 0,
+            auto_reconnect: true,
+            regex_pattern: None,
+            struct_schema: None,
+        };
+        let mut p = StreamPipeline::new(&cfg, 1, RecorderTap::default());
+        let t1 = p.resolve_channel_time_ms(65530.0, 1.0);
+        let t2 = p.resolve_channel_time_ms(65535.0, 1.0);
+        let t3 = p.resolve_channel_time_ms(5.0, 1.0);
+        assert_eq!(t1, 65530.0);
+        assert_eq!(t2, 65535.0);
+        assert!((t3 - 65541.0).abs() < 1e-6, "expected 65541.0, got {t3}");
     }
 }

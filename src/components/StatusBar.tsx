@@ -1,3 +1,4 @@
+import { Download, X } from "lucide-react";
 import { useAppStore } from "../stores/useAppStore";
 
 const SOURCE_BADGES: Record<string, string> = {
@@ -23,12 +24,22 @@ export function StatusBar() {
   const networkEndpoint = useAppStore((s) => s.networkEndpoint);
   const selectedPort = useAppStore((s) => s.selectedPort);
   const baudRate = useAppStore((s) => s.baudRate);
+  const dataBits = useAppStore((s) => s.dataBits);
+  const parity = useAppStore((s) => s.parity);
+  const stopBits = useAppStore((s) => s.stopBits);
+  const flowControl = useAppStore((s) => s.flowControl);
   const channelCount = useAppStore((s) => s.channelCount);
   const frameRateHz = useAppStore((s) => s.frameRateHz);
   const renderFps = useAppStore((s) => s.renderFps);
   const droppedFrames = useAppStore((s) => s.droppedFrames);
   const rxBytesPerSec = useAppStore((s) => s.rxBytesPerSec);
   const estopArmed = useAppStore((s) => s.estopArmed);
+  const recording = useAppStore((s) => s.recording);
+  const recordingFrames = useAppStore((s) => s.recordingFrames);
+  const recordingMarkers = useAppStore((s) => s.recordingMarkers);
+  const lastRecording = useAppStore((s) => s.lastRecording);
+  const exportLastRecordingCsv = useAppStore((s) => s.exportLastRecordingCsv);
+  const dismissLastRecording = useAppStore((s) => s.dismissLastRecording);
   const dtr = useAppStore((s) => s.dtr);
   const rts = useAppStore((s) => s.rts);
   const toggleDtr = useAppStore((s) => s.toggleDtr);
@@ -38,10 +49,13 @@ export function StatusBar() {
   const isNetwork =
     sourceKind === "udp" || sourceKind === "tcp_server" || sourceKind === "tcp_client";
   const activeProto = sourceKind === "mock" ? "just_float" : protocol;
+  const parityChar = parity === "even" ? "E" : parity === "odd" ? "O" : "N";
+  const flowSuffix =
+    flowControl === "hardware" ? " HW" : flowControl === "software" ? " SW" : "";
   const endpointSummary = isNetwork
     ? networkEndpoint
     : sourceKind === "serial"
-    ? `${selectedPort || "未选端口"} · ${baudRate} 8N1`
+    ? `${selectedPort || "未选端口"} · ${baudRate} ${dataBits}${parityChar}${stopBits}${flowSuffix}`
     : selectedPort;
 
   const statusColor = estopArmed
@@ -90,6 +104,35 @@ export function StatusBar() {
       </div>
 
       <div className="flex items-center gap-2.5 shrink-0">
+        {recording ? (
+          <span className="inline-flex items-center gap-1 px-1.5 rounded border border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[10px] text-[var(--danger)]">
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--danger)] animate-pulse" />
+            REC {recordingFrames}帧{recordingMarkers > 0 ? ` · ${recordingMarkers}tag` : ""}
+          </span>
+        ) : (
+          lastRecording && (
+            <div className="inline-flex items-center gap-1 px-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[10px]">
+              <button
+                type="button"
+                onClick={() => void exportLastRecordingCsv()}
+                title={`将上次录包 (${lastRecording.mcapPath}) 转为完整 CSV`}
+                className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <Download className="w-2.5 h-2.5" />
+                <span>导出完整 CSV ({lastRecording.frames})</span>
+              </button>
+              <button
+                type="button"
+                onClick={dismissLastRecording}
+                title="关闭提示"
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="w-2.5 h-2.5" />
+              </button>
+            </div>
+          )
+        )}
+
         <span>{renderFps} FPS</span>
         <span>{frameRateHz.toFixed(1)} Hz</span>
         <span

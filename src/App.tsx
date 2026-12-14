@@ -15,6 +15,10 @@ export function App() {
   const paletteOpen = useAppStore((s) => s.paletteOpen);
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
   const togglePause = useAppStore((s) => s.togglePause);
+  const connected = useAppStore((s) => s.connected);
+  const recording = useAppStore((s) => s.recording);
+  const toggleRecording = useAppStore((s) => s.toggleRecording);
+  const addMarker = useAppStore((s) => s.addMarker);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -31,17 +35,44 @@ export function App() {
         setPaletteOpen(!paletteOpen);
         return;
       }
-      if (e.code === "Space" && !paletteOpen) {
-        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-        if (tag !== "input" && tag !== "textarea" && tag !== "select") {
-          e.preventDefault();
-          togglePause();
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        if (connected || recording) {
+          void toggleRecording();
         }
+        return;
+      }
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const inInput = tag === "input" || tag === "textarea" || tag === "select";
+      if (e.code === "Space" && !paletteOpen && !inInput) {
+        e.preventDefault();
+        togglePause();
+        return;
+      }
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "m" &&
+        !paletteOpen &&
+        !inInput &&
+        recording
+      ) {
+        e.preventDefault();
+        void addMarker("marker", "");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, setPaletteOpen, togglePause]);
+  }, [
+    paletteOpen,
+    setPaletteOpen,
+    togglePause,
+    connected,
+    recording,
+    toggleRecording,
+    addMarker,
+  ]);
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">

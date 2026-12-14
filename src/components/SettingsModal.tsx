@@ -6,6 +6,10 @@ import { useAppStore } from "../stores/useAppStore";
 import type {
   ChecksumKind,
   Endianness,
+  SerialDataBits,
+  SerialFlowControl,
+  SerialParity,
+  SerialStopBits,
   StructFieldType,
   TimebaseMode,
 } from "../types/telemetry";
@@ -43,6 +47,34 @@ const TIMEBASE_OPTIONS: SelectOption[] = [
   { value: "channel", label: "指定通道时间戳 (ms)", description: "直接使用 MCU 上传的时间戳通道" },
 ];
 
+const DATA_BITS_OPTIONS: SelectOption[] = [
+  { value: "8", label: "8 位" },
+  { value: "7", label: "7 位" },
+];
+
+const PARITY_OPTIONS: SelectOption[] = [
+  { value: "none", label: "无校验 (N)" },
+  { value: "even", label: "偶校验 (E)" },
+  { value: "odd", label: "奇校验 (O)" },
+];
+
+const STOP_BITS_OPTIONS: SelectOption[] = [
+  { value: "1", label: "1 位" },
+  { value: "2", label: "2 位" },
+];
+
+const FLOW_CONTROL_OPTIONS: SelectOption[] = [
+  { value: "none", label: "无流控" },
+  { value: "hardware", label: "硬件 RTS/CTS" },
+  { value: "software", label: "软件 XON/XOFF" },
+];
+
+const DERIVED_OP_OPTIONS: SelectOption[] = [
+  { value: "diff", label: "A - B (差值)" },
+  { value: "deriv", label: "d/dt(A) (微分)" },
+  { value: "norm3", label: "√(A²+B²+C²) (模长)" },
+];
+
 export function SettingsModal() {
   const open = useAppStore((s) => s.settingsOpen);
   const setOpen = useAppStore((s) => s.setSettingsOpen);
@@ -55,11 +87,20 @@ export function SettingsModal() {
   const structSchema = useAppStore((s) => s.structSchema);
   const estopPayload = useAppStore((s) => s.estopPayload);
   const estopMode = useAppStore((s) => s.estopMode);
+  const sessionsDir = useAppStore((s) => s.sessionsDir);
   const setTimebaseConfig = useAppStore((s) => s.setTimebaseConfig);
+
+  const dataBits = useAppStore((s) => s.dataBits);
+  const parity = useAppStore((s) => s.parity);
+  const stopBits = useAppStore((s) => s.stopBits);
+  const flowControl = useAppStore((s) => s.flowControl);
+  const setSerialFraming = useAppStore((s) => s.setSerialFraming);
 
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
+  const channelUnits = useAppStore((s) => s.channelUnits);
   const setChannelAlias = useAppStore((s) => s.setChannelAlias);
+  const setChannelUnit = useAppStore((s) => s.setChannelUnit);
   const derivedChannels = useAppStore((s) => s.derivedChannels);
   const upsertDerivedChannel = useAppStore((s) => s.upsertDerivedChannel);
   const removeDerivedChannel = useAppStore((s) => s.removeDerivedChannel);
@@ -364,6 +405,71 @@ export function SettingsModal() {
                 )}
               </div>
 
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2.5">
+                <div className="font-medium text-[var(--text-primary)]">
+                  硬件串口帧格式与流控 (重连生效)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">数据位</label>
+                    <CustomSelect
+                      value={String(dataBits)}
+                      options={DATA_BITS_OPTIONS}
+                      onChange={(v) => setSerialFraming({ dataBits: Number(v) as SerialDataBits })}
+                      className="w-full"
+                      menuWidthClass="w-28"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">校验位</label>
+                    <CustomSelect
+                      value={parity}
+                      options={PARITY_OPTIONS}
+                      onChange={(v) => setSerialFraming({ parity: v as SerialParity })}
+                      className="w-full"
+                      menuWidthClass="w-32"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">停止位</label>
+                    <CustomSelect
+                      value={String(stopBits)}
+                      options={STOP_BITS_OPTIONS}
+                      onChange={(v) => setSerialFraming({ stopBits: Number(v) as SerialStopBits })}
+                      className="w-full"
+                      menuWidthClass="w-28"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">流控</label>
+                    <CustomSelect
+                      value={flowControl}
+                      options={FLOW_CONTROL_OPTIONS}
+                      onChange={(v) => setSerialFraming({ flowControl: v as SerialFlowControl })}
+                      className="w-full"
+                      menuWidthClass="w-36"
+                      align="right"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
+                <div className="font-medium text-[var(--text-primary)]">
+                  无损录包 (.mcap) 存储根目录
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  留空默认写入 <code className="font-terminal">~/SeriaSessions</code>，按日期与时间戳自动建目录并生成 meta.json。
+                </div>
+                <input
+                  type="text"
+                  value={sessionsDir}
+                  onChange={(e) => setTimebaseConfig({ sessionsDir: e.target.value })}
+                  placeholder="~/SeriaSessions"
+                  className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-xs outline-none focus:border-[var(--border-strong)]"
+                />
+              </div>
+
               <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between">
                 <div>
                   <div className="font-medium text-[var(--text-primary)]">
@@ -410,20 +516,27 @@ export function SettingsModal() {
             <div className="space-y-4">
               <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
                 <div className="font-medium text-[var(--text-primary)]">
-                  物理通道显示别名 (可选)
+                  物理通道别名与物理单位 (可选，随录包与 CSV 导出)
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {Array.from({ length: channelCount }, (_, i) => (
                     <div key={i} className="flex items-center gap-1.5">
-                      <span className="w-8 font-num text-[11px] text-[var(--text-muted)]">
+                      <span className="w-8 font-num text-[11px] text-[var(--text-muted)] shrink-0">
                         CH{i}
                       </span>
                       <input
                         type="text"
                         value={channelAliases[i] ?? ""}
                         onChange={(e) => setChannelAlias(i, e.target.value)}
-                        placeholder={`CH${i}`}
+                        placeholder={`CH${i} 别名`}
                         className="flex-1 min-w-0 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={channelUnits[i] ?? ""}
+                        onChange={(e) => setChannelUnit(i, e.target.value)}
+                        placeholder="单位"
+                        className="w-20 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
                       />
                     </div>
                   ))}
@@ -466,20 +579,18 @@ export function SettingsModal() {
                       onChange={(e) => upsertDerivedChannel({ ...d, label: e.target.value })}
                       className="w-20 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs outline-none"
                     />
-                    <select
+                    <CustomSelect
                       value={d.op}
-                      onChange={(e) =>
+                      options={DERIVED_OP_OPTIONS}
+                      onChange={(v) =>
                         upsertDerivedChannel({
                           ...d,
-                          op: e.target.value as typeof d.op,
+                          op: v as typeof d.op,
                         })
                       }
-                      className="px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-xs outline-none"
-                    >
-                      <option value="diff">A - B (差值)</option>
-                      <option value="deriv">d/dt(A) (微分)</option>
-                      <option value="norm3">√(A²+B²+C²) (模长)</option>
-                    </select>
+                      className="w-40"
+                      menuWidthClass="w-44"
+                    />
                     <input
                       type="number"
                       min={0}

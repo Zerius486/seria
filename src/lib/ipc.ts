@@ -3,6 +3,10 @@ import type {
   ChecksumKind,
   ConnectConfig,
   PortInfo,
+  RecordMarker,
+  RecordStartConfig,
+  RecordingStatus,
+  RecordingSummary,
   TelemetryEvent,
 } from "../types/telemetry";
 
@@ -93,4 +97,33 @@ export async function saveExportFile(
   content: string
 ): Promise<string> {
   return invoke<string>("save_export_file", { filename, content });
+}
+
+export async function resetMetrics(): Promise<void> {
+  await invoke("reset_metrics");
+}
+
+export async function startRecording(
+  config: RecordStartConfig
+): Promise<RecordingStatus> {
+  return invoke<RecordingStatus>("start_recording", { config });
+}
+
+export async function stopRecording(): Promise<RecordingSummary> {
+  return invoke<RecordingSummary>("stop_recording");
+}
+
+export async function addRecordMarker(
+  label: string,
+  note: string
+): Promise<RecordMarker> {
+  return invoke<RecordMarker>("add_record_marker", { label, note });
+}
+
+export async function getRecordingStatus(): Promise<RecordingStatus> {
+  return invoke<RecordingStatus>("get_recording_status");
+}
+
+export async function exportMcapToCsv(mcapPath: string): Promise<string> {
+  return invoke<string>("export_mcap_to_csv", { mcapPath });
 }

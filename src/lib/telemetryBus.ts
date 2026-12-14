@@ -4,7 +4,7 @@ import type { DerivedChannelDef, FftFrame } from "../types/telemetry";
 export const MAX_RAW_CHANNELS = 16;
 export const MAX_DERIVED_CHANNELS = 4;
 export const TOTAL_CHANNELS = MAX_RAW_CHANNELS + MAX_DERIVED_CHANNELS;
-export const RING_CAPACITY = 4096;
+export const RING_CAPACITY = 65536;
 const HEX_RING_CAPACITY = 4096;
 
 export function getChannelColorVar(idx: number): string {
@@ -40,6 +40,7 @@ class TelemetryBus {
   );
   private head = 0;
   private count = 0;
+  private sampleSeq = 0;
   private lastRawForDeriv = new Float64Array(MAX_RAW_CHANNELS);
   private lastTsSec = 0;
   private hasPrevDeriv = false;
@@ -62,6 +63,7 @@ class TelemetryBus {
   clear() {
     this.head = 0;
     this.count = 0;
+    this.sampleSeq = 0;
     this.hasPrevDeriv = false;
     this.hexBuffer = [];
     this.fftFrame = null;
@@ -130,6 +132,7 @@ class TelemetryBus {
       if (this.count < RING_CAPACITY) {
         this.count += 1;
       }
+      this.sampleSeq += 1;
     }
 
     this.scheduleNotify();
@@ -171,10 +174,59 @@ class TelemetryBus {
     return this.channels.map((ch) => ch[lastSlot]);
   }
 
+  getLatestTimestampSec(): number {
+    if (this.count === 0) return 0;
+    const lastSlot = (this.head - 1 + RING_CAPACITY) % RING_CAPACITY;
+    return this.timestamps[lastSlot];
+  }
+
+  getSampleSeq(): number {
+    return this.sampleSeq;
+  }
+
+  scanEdgeTrigger(
+    chIdx: number,
+    edge: "rising" | "falling",
+    level: number,
+    sinceSeq: number
+  ): { hit: boolean; hitTsSec: number; latestSeq: number } {
+    const latestSeq = this.sampleSeq;
+    if (this.count < 2 || latestSeq <= 1) {
+      return { hit: false, hitTsSec: 0, latestSeq };
+    }
+    const chArr = this.channels[chIdx];
+    if (!chArr) {
+      return { hit: false, hitTsSec: 0, latestSeq };
+    }
+
+    const earliestSeq = latestSeq - this.count;
+    const startSeq = Math.max(earliestSeq + 1, sinceSeq);
+    const oldestOffset = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+
+    for (let seq = startSeq; seq <= latestSeq; seq++) {
+      const curLogical = seq - 1 - earliestSeq;
+      const prevLogical = curLogical - 1;
+      if (prevLogical < 0 || curLogical >= this.count) continue;
+      const prevSlot = (oldestOffset + prevLogical) % RING_CAPACITY;
+      const curSlot = (oldestOffset + curLogical) % RING_CAPACITY;
+      const prevVal = chArr[prevSlot];
+      const curVal = chArr[curSlot];
+      const hit =
+        (edge === "rising" && prevVal < level && curVal >= level) ||
+        (edge === "falling" && prevVal > level && curVal <= level);
+      if (hit) {
+        return { hit: true, hitTsSec: this.timestamps[curSlot], latestSeq: seq };
+      }
+    }
+
+    return { hit: false, hitTsSec: 0, latestSeq };
+  }
+
   exportCsv(
     channelIndices: number[],
     aliases?: Record<number, string>,
-    derivedDefs?: DerivedChannelDef[]
+    derivedDefs?: DerivedChannelDef[],
+    units?: Record<number, string>
   ): string {
     if (this.count === 0) {
       return "time_s\n";
@@ -183,7 +235,11 @@ class TelemetryBus {
     const t0 = this.timestamps[oldestOffset];
     const header = [
       "time_s",
-      ...channelIndices.map((idx) => getChannelLabel(idx, aliases, derivedDefs)),
+      ...channelIndices.map((idx) => {
+        const label = getChannelLabel(idx, aliases, derivedDefs);
+        const unit = idx < MAX_RAW_CHANNELS ? units?.[idx]?.trim() : "";
+        return unit ? `${label} (${unit})` : label;
+      }),
     ].join(",");
 
     const lines = new Array<string>(this.count + 1);

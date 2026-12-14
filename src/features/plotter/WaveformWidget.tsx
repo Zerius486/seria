@@ -4,8 +4,11 @@ import {
   Check,
   Crosshair,
   Download,
+  Eraser,
+  Lock,
   Plug,
   Sliders,
+  Unlock,
   Zap,
 } from "lucide-react";
 import uPlot from "uplot";
@@ -23,8 +26,16 @@ interface WaveformWidgetProps {
   syncKey?: string;
 }
 
-const TIMEBASE_OPTIONS = [1, 2, 4] as const;
+const TIMEBASE_OPTIONS = [1, 2, 5, 10, 30] as const;
+type TimebaseWindow = (typeof TIMEBASE_OPTIONS)[number];
 type TriggerEdge = "off" | "rising" | "falling";
+type TriggerState = "idle" | "armed" | "post";
+
+interface CursorPoint {
+  t: number;
+  y: number;
+  chLabel: string;
+}
 
 function getCssVar(name: string, fallback: string): string {
   const val = getComputedStyle(document.documentElement)
@@ -49,21 +60,23 @@ export function WaveformWidget({
     max: number;
     shrinkFrames: number;
   } | null>(null);
-  const prevTrigValRef = useRef<number | null>(null);
 
   const theme = useAppStore((s) => s.theme);
   const connected = useAppStore((s) => s.connected);
   const connect = useAppStore((s) => s.connect);
   const togglePause = useAppStore((s) => s.togglePause);
+  const clearWaveform = useAppStore((s) => s.clearWaveform);
   const paused = useAppStore((s) => s.paused);
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
+  const channelUnits = useAppStore((s) => s.channelUnits);
   const derivedChannels = useAppStore((s) => s.derivedChannels);
   const boundChannels = useAppStore((s) => s.scopeBindings[scopeId]);
   const toggleScopeChannel = useAppStore((s) => s.toggleScopeChannel);
   const saveExport = useAppStore((s) => s.saveExport);
 
-  const [windowSec, setWindowSec] = useState<1 | 2 | 4>(4);
+  const [windowSec, setWindowSec] = useState<TimebaseWindow>(5);
+  const [yLocked, setYLocked] = useState<boolean>(false);
   const [hiddenMap, setHiddenMap] = useState<Record<number, boolean>>({});
   const [latestVals, setLatestVals] = useState<Record<number, number>>({});
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -71,28 +84,63 @@ export function WaveformWidget({
   const [triggerEdge, setTriggerEdge] = useState<TriggerEdge>("off");
   const [triggerChannel, setTriggerChannel] = useState<number>(0);
   const [triggerLevel, setTriggerLevel] = useState<number>(10);
-  const [triggerArmed, setTriggerArmed] = useState<boolean>(false);
+  const [triggerState, setTriggerState] = useState<TriggerState>("idle");
 
   const [measureMode, setMeasureMode] = useState<boolean>(false);
-  const [cursorA, setCursorA] = useState<{ t: number; y: number } | null>(null);
-  const [cursorB, setCursorB] = useState<{ t: number; y: number } | null>(null);
+  const [cursorA, setCursorA] = useState<CursorPoint | null>(null);
+  const [cursorB, setCursorB] = useState<CursorPoint | null>(null);
+
+  const yLockedRef = useRef(false);
+  yLockedRef.current = yLocked;
+
   const measureModeRef = useRef(false);
   measureModeRef.current = measureMode;
 
+  const cursorARef = useRef<CursorPoint | null>(null);
+  cursorARef.current = cursorA;
+  const cursorBRef = useRef<CursorPoint | null>(null);
+  cursorBRef.current = cursorB;
+
+  const hiddenMapRef = useRef(hiddenMap);
+  hiddenMapRef.current = hiddenMap;
+
+  const boundChannelsRef = useRef(boundChannels);
+  boundChannelsRef.current = boundChannels;
+
+  const trigSeqRef = useRef<number>(0);
+  const postTrigTargetTsRef = useRef<number | null>(null);
   const triggerCfgRef = useRef({
     edge: triggerEdge,
     ch: triggerChannel,
     level: triggerLevel,
-    armed: triggerArmed,
+    state: triggerState,
   });
   triggerCfgRef.current = {
     edge: triggerEdge,
     ch: triggerChannel,
     level: triggerLevel,
-    armed: triggerArmed,
+    state: triggerState,
   };
 
   const [hasSamples, setHasSamples] = useState(() => telemetryBus.hasData());
+
+  useEffect(() => {
+    if (paused && triggerState !== "idle") {
+      postTrigTargetTsRef.current = null;
+      setTriggerState("idle");
+    }
+  }, [paused, triggerState]);
+
+  useEffect(() => {
+    if (!connected && triggerState !== "idle") {
+      postTrigTargetTsRef.current = null;
+      setTriggerState("idle");
+    }
+  }, [connected, triggerState]);
+
+  useEffect(() => {
+    plotRef.current?.redraw(false);
+  }, [measureMode, cursorA, cursorB]);
 
   useEffect(() => {
     if (!pickerOpen && !triggerOpen) return;
@@ -121,8 +169,9 @@ export function WaveformWidget({
     if (!el) return;
 
     zoomedXRef.current = null;
-    yBoundsRef.current = null;
-    prevTrigValRef.current = null;
+    if (!yLockedRef.current) {
+      yBoundsRef.current = null;
+    }
 
     const textColor = getCssVar("--text-muted", "#71717a");
     const gridColor = getCssVar("--grid-line", "rgba(255,255,255,0.055)");
@@ -155,13 +204,15 @@ export function WaveformWidget({
       windowSec,
       boundChannels,
       visibleFlags,
-      Math.min(600, Math.max(200, Math.floor(initialW / 2)))
+      Math.min(720, Math.max(220, Math.floor(initialW / 2)))
     );
 
     const initPad = Math.max(0.5, initialSlice.yMax - initialSlice.yMin) * 0.12;
-    const initYMin = initialSlice.yMin - initPad;
-    const initYMax = initialSlice.yMax + initPad;
-    yBoundsRef.current = { min: initYMin, max: initYMax, shrinkFrames: 0 };
+    const initYMin = yBoundsRef.current?.min ?? initialSlice.yMin - initPad;
+    const initYMax = yBoundsRef.current?.max ?? initialSlice.yMax + initPad;
+    if (!yBoundsRef.current) {
+      yBoundsRef.current = { min: initYMin, max: initYMax, shrinkFrames: 0 };
+    }
 
     const opts: uPlot.Options = {
       width: initialW,
@@ -195,6 +246,45 @@ export function WaveformWidget({
               cursorRef.current.textContent =
                 Math.abs(val) < 1e-4 ? "t = 0.000s" : `t = ${val.toFixed(3)}s`;
             }
+          },
+        ],
+        draw: [
+          (u) => {
+            if (!measureModeRef.current) return;
+            const ctx = u.ctx;
+            const { left, top, width, height } = u.bbox;
+            const dpr = window.devicePixelRatio || 1;
+            const drawCursorLine = (
+              pt: CursorPoint | null,
+              tag: string,
+              color: string
+            ) => {
+              if (!pt) return;
+              const cx = u.valToPos(pt.t, "x", true);
+              if (!Number.isFinite(cx) || cx < left || cx > left + width) return;
+              ctx.save();
+              ctx.strokeStyle = color;
+              ctx.lineWidth = Math.max(1, dpr);
+              ctx.beginPath();
+              ctx.moveTo(cx, top);
+              ctx.lineTo(cx, top + height);
+              ctx.stroke();
+
+              const boxW = 15 * dpr;
+              const boxH = 15 * dpr;
+              const boxX = Math.min(left + width - boxW - 2 * dpr, cx + 2 * dpr);
+              ctx.fillStyle = color;
+              ctx.fillRect(boxX, top + 4 * dpr, boxW, boxH);
+              ctx.fillStyle = "#09090b";
+              ctx.font = `600 ${10 * dpr}px "Geist Variable", "Geist", sans-serif`;
+              ctx.textAlign = "center";
+              ctx.textBaseline = "middle";
+              ctx.fillText(tag, boxX + boxW / 2, top + 4 * dpr + boxH / 2);
+              ctx.restore();
+            };
+
+            drawCursorLine(cursorARef.current, "A", "#38bdf8");
+            drawCursorLine(cursorBRef.current, "B", "#f59e0b");
           },
         ],
       },
@@ -248,18 +338,38 @@ export function WaveformWidget({
 
     const onClick = () => {
       if (!measureModeRef.current || !plotRef.current) return;
-      const idx = plotRef.current.cursor.idx;
-      if (idx == null || !plotRef.current.data[0]) return;
-      const tVal = Number(plotRef.current.data[0][idx]);
-      const ySeries = plotRef.current.data[1];
-      const yVal = ySeries && ySeries[idx] != null ? Number(ySeries[idx]) : 0;
+      const plot = plotRef.current;
+      const idx = plot.cursor.idx;
+      if (idx == null || !plot.data[0]) return;
+      const tVal = Number(plot.data[0][idx]);
       if (!Number.isFinite(tVal)) return;
+
+      const curBound = boundChannelsRef.current;
+      let visPos = curBound.findIndex((ch) => !hiddenMapRef.current[ch]);
+      if (visPos < 0) visPos = 0;
+      const targetChIdx = curBound[visPos] ?? 0;
+      const st = useAppStore.getState();
+      const chLabel = getChannelLabel(
+        targetChIdx,
+        st.channelAliases,
+        st.derivedChannels
+      );
+      const ySeries = plot.data[visPos + 1];
+      const yVal = ySeries && ySeries[idx] != null ? Number(ySeries[idx]) : 0;
+
+      if (!st.paused) {
+        st.togglePause();
+      }
+
       setCursorA((prevA) => {
-        if (!prevA) return { t: tVal, y: yVal };
+        if (!prevA) return { t: tVal, y: yVal, chLabel };
         setCursorB((prevB) => {
-          if (!prevB) return { t: tVal, y: yVal };
+          if (!prevB) return { t: tVal, y: yVal, chLabel };
           return null;
         });
+        if (cursorBRef.current) {
+          return { t: tVal, y: yVal, chLabel };
+        }
         return prevA;
       });
     };
@@ -290,8 +400,8 @@ export function WaveformWidget({
       if (!plot) return;
 
       const maxBuckets = Math.min(
-        600,
-        Math.max(200, Math.floor(plotWidthRef.current / 2))
+        720,
+        Math.max(220, Math.floor(plotWidthRef.current / 2))
       );
       const slice = telemetryBus.extractWindow(
         windowSec,
@@ -299,64 +409,67 @@ export function WaveformWidget({
         visibleFlags,
         maxBuckets
       );
-      if (slice.hasSamples) setHasSamples(true);
+      setHasSamples(slice.hasSamples);
 
       const tcfg = triggerCfgRef.current;
-      if (tcfg.armed && tcfg.edge !== "off" && !telemetryBus.paused) {
-        const latest = telemetryBus.getLatestValues();
-        const curVal = latest[tcfg.ch] ?? 0;
-        const prevVal = prevTrigValRef.current;
-        prevTrigValRef.current = curVal;
-        if (prevVal !== null) {
-          const hit =
-            (tcfg.edge === "rising" &&
-              prevVal < tcfg.level &&
-              curVal >= tcfg.level) ||
-            (tcfg.edge === "falling" &&
-              prevVal > tcfg.level &&
-              curVal <= tcfg.level);
-          if (hit) {
-            setTriggerArmed(false);
-            if (!useAppStore.getState().paused) {
-              useAppStore.getState().togglePause();
-            }
+      if (tcfg.state === "armed" && tcfg.edge !== "off" && !telemetryBus.paused) {
+        const res = telemetryBus.scanEdgeTrigger(
+          tcfg.ch,
+          tcfg.edge,
+          tcfg.level,
+          trigSeqRef.current
+        );
+        trigSeqRef.current = res.latestSeq;
+        if (res.hit) {
+          postTrigTargetTsRef.current = res.hitTsSec + windowSec * 0.75;
+          setTriggerState("post");
+        }
+      } else if (tcfg.state === "post" && !telemetryBus.paused) {
+        const targetTs = postTrigTargetTsRef.current;
+        if (targetTs !== null && telemetryBus.getLatestTimestampSec() >= targetTs) {
+          postTrigTargetTsRef.current = null;
+          setTriggerState("idle");
+          if (!useAppStore.getState().paused) {
+            useAppStore.getState().togglePause();
           }
         }
       }
 
-      const rawSpan = Math.max(0.5, slice.yMax - slice.yMin);
-      const pad = rawSpan * 0.12;
-      const targetMin = slice.yMin - pad;
-      const targetMax = slice.yMax + pad;
-      const cur = yBoundsRef.current;
-
       let yChanged = false;
-      if (!cur) {
-        yBoundsRef.current = { min: targetMin, max: targetMax, shrinkFrames: 0 };
-        yChanged = true;
-      } else if (slice.yMin < cur.min || slice.yMax > cur.max) {
-        cur.min = Math.min(cur.min, targetMin);
-        cur.max = Math.max(cur.max, targetMax);
-        cur.shrinkFrames = 0;
-        yChanged = true;
-      } else {
-        const curSpan = cur.max - cur.min;
-        if (curSpan > 0 && rawSpan / curSpan < 0.58) {
-          cur.shrinkFrames += 1;
-          if (cur.shrinkFrames > 60) {
-            const nextMin = cur.min * 0.85 + targetMin * 0.15;
-            const nextMax = cur.max * 0.85 + targetMax * 0.15;
-            if (
-              Math.abs(nextMin - cur.min) > 1e-3 ||
-              Math.abs(nextMax - cur.max) > 1e-3
-            ) {
-              cur.min = nextMin;
-              cur.max = nextMax;
-              yChanged = true;
-            }
-          }
-        } else {
+      if (!yLockedRef.current) {
+        const rawSpan = Math.max(0.5, slice.yMax - slice.yMin);
+        const pad = rawSpan * 0.12;
+        const targetMin = slice.yMin - pad;
+        const targetMax = slice.yMax + pad;
+        const cur = yBoundsRef.current;
+
+        if (!cur) {
+          yBoundsRef.current = { min: targetMin, max: targetMax, shrinkFrames: 0 };
+          yChanged = true;
+        } else if (slice.yMin < cur.min || slice.yMax > cur.max) {
+          cur.min = Math.min(cur.min, targetMin);
+          cur.max = Math.max(cur.max, targetMax);
           cur.shrinkFrames = 0;
+          yChanged = true;
+        } else {
+          const curSpan = cur.max - cur.min;
+          if (curSpan > 0 && rawSpan / curSpan < 0.58) {
+            cur.shrinkFrames += 1;
+            if (cur.shrinkFrames > 60) {
+              const nextMin = cur.min * 0.85 + targetMin * 0.15;
+              const nextMax = cur.max * 0.85 + targetMax * 0.15;
+              if (
+                Math.abs(nextMin - cur.min) > 1e-3 ||
+                Math.abs(nextMax - cur.max) > 1e-3
+              ) {
+                cur.min = nextMin;
+                cur.max = nextMax;
+                yChanged = true;
+              }
+            }
+          } else {
+            cur.shrinkFrames = 0;
+          }
         }
       }
 
@@ -400,9 +513,24 @@ export function WaveformWidget({
 
   const handleExportCsv = async () => {
     const chs = boundChannels.length > 0 ? boundChannels : rawIndices;
-    const csv = telemetryBus.exportCsv(chs, channelAliases, derivedChannels);
+    const csv = telemetryBus.exportCsv(
+      chs,
+      channelAliases,
+      derivedChannels,
+      channelUnits
+    );
     const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     await saveExport(`seria_${scopeId}_${ts}.csv`, csv);
+  };
+
+  const handleClear = () => {
+    yBoundsRef.current = null;
+    zoomedXRef.current = null;
+    postTrigTargetTsRef.current = null;
+    setTriggerState("idle");
+    setCursorA(null);
+    setCursorB(null);
+    clearWaveform();
   };
 
   const dtMs =
@@ -418,6 +546,7 @@ export function WaveformWidget({
             const active = !hiddenMap[idx];
             const color = `var(${getChannelColorVar(idx)})`;
             const val = latestVals[idx] ?? 0;
+            const unit = idx < MAX_RAW_CHANNELS ? channelUnits[idx]?.trim() : "";
             return (
               <button
                 key={idx}
@@ -447,6 +576,9 @@ export function WaveformWidget({
                 <span className="text-[var(--text-primary)] font-medium">
                   {val.toFixed(2)}
                 </span>
+                {unit && (
+                  <span className="text-[10px] text-[var(--text-muted)]">{unit}</span>
+                )}
               </button>
             );
           })}
@@ -501,26 +633,37 @@ export function WaveformWidget({
             <button
               type="button"
               onClick={() => setTriggerOpen((v) => !v)}
-              title="边沿单次触发冻结"
+              title="边沿单次触发冻结 (保留 75% 触发后波形)"
               className="h-6 inline-flex items-center gap-1 px-1.5 rounded border text-[10px] font-num cursor-pointer transition"
               style={{
-                borderColor: triggerArmed
-                  ? "var(--warning)"
-                  : "var(--border-subtle)",
-                backgroundColor: triggerArmed
-                  ? "var(--warning-soft)"
-                  : "var(--bg-canvas)",
-                color: triggerArmed ? "var(--warning)" : "var(--text-muted)",
+                borderColor:
+                  triggerState !== "idle"
+                    ? "var(--warning)"
+                    : "var(--border-subtle)",
+                backgroundColor:
+                  triggerState !== "idle"
+                    ? "var(--warning-soft)"
+                    : "var(--bg-canvas)",
+                color:
+                  triggerState !== "idle"
+                    ? "var(--warning)"
+                    : "var(--text-muted)",
               }}
             >
               <Zap className="w-3 h-3" />
-              <span>{triggerArmed ? "Armed" : "Trig"}</span>
+              <span>
+                {triggerState === "post"
+                  ? "Post..."
+                  : triggerState === "armed"
+                  ? "Armed"
+                  : "Trig"}
+              </span>
             </button>
 
             {triggerOpen && (
               <div className="absolute right-0 mt-1.5 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-2.5 z-50 space-y-2 text-xs">
                 <div className="font-medium text-[var(--text-primary)]">
-                  单次边沿触发 (Single Freeze)
+                  单次边沿触发 (Post-Trigger 75%)
                 </div>
                 <div className="grid grid-cols-3 gap-1">
                   {(["off", "rising", "falling"] as const).map((edge) => (
@@ -572,10 +715,17 @@ export function WaveformWidget({
                 <button
                   type="button"
                   onClick={() => {
+                    if (triggerState !== "idle") {
+                      postTrigTargetTsRef.current = null;
+                      setTriggerState("idle");
+                      setTriggerOpen(false);
+                      return;
+                    }
                     if (triggerEdge === "off") setTriggerEdge("rising");
-                    prevTrigValRef.current = null;
+                    trigSeqRef.current = telemetryBus.getSampleSeq();
+                    postTrigTargetTsRef.current = null;
                     if (paused) togglePause();
-                    setTriggerArmed(true);
+                    setTriggerState("armed");
                     setTriggerOpen(false);
                   }}
                   className="w-full py-1 rounded text-xs font-medium cursor-pointer"
@@ -584,11 +734,36 @@ export function WaveformWidget({
                     color: "var(--primary-fg)",
                   }}
                 >
-                  启动单次捕获 (Arm Single)
+                  {triggerState !== "idle"
+                    ? "取消触发等待"
+                    : "启动单次捕获 (Arm Single)"}
                 </button>
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            onClick={() => setYLocked((v) => !v)}
+            title={yLocked ? "已锁定 Y 轴量程 (点击恢复自适应)" : "锁定当前 Y 轴量程"}
+            className="h-6 inline-flex items-center gap-1 px-1.5 rounded border text-[10px] font-num cursor-pointer transition"
+            style={{
+              borderColor: yLocked
+                ? "var(--border-strong)"
+                : "var(--border-subtle)",
+              backgroundColor: yLocked
+                ? "var(--bg-elevated)"
+                : "var(--bg-canvas)",
+              color: yLocked ? "var(--text-primary)" : "var(--text-muted)",
+            }}
+          >
+            {yLocked ? (
+              <Lock className="w-3 h-3" />
+            ) : (
+              <Unlock className="w-3 h-3" />
+            )}
+            <span>{yLocked ? "Lock Y" : "Auto Y"}</span>
+          </button>
 
           <button
             type="button"
@@ -611,6 +786,15 @@ export function WaveformWidget({
           >
             <Crosshair className="w-3 h-3" />
             <span>A/B</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleClear}
+            title="清空波形缓冲"
+            className="h-6 w-6 flex items-center justify-center rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
+          >
+            <Eraser className="w-3 h-3" />
           </button>
 
           <button
@@ -648,7 +832,7 @@ export function WaveformWidget({
 
           <span
             ref={cursorRef}
-            className="text-[11px] font-num text-[var(--text-muted)] px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)]"
+            className="hidden sm:inline text-[11px] font-num text-[var(--text-muted)] px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)]"
           >
             Sync Cursor
           </span>
@@ -659,10 +843,10 @@ export function WaveformWidget({
         <div className="flex items-center justify-between gap-2 px-2 py-1 mb-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-num text-[var(--text-secondary)] shrink-0">
           <span>
             {!cursorA
-              ? "点击波形放置游标 A"
+              ? "点击波形放置游标 A (自动暂停以便精确读数)"
               : !cursorB
-              ? `A: (${cursorA.t.toFixed(3)}s, ${cursorA.y.toFixed(2)}) · 点击放置游标 B`
-              : `Δt = ${dtMs?.toFixed(1)} ms · f = ${freqHz?.toFixed(2)} Hz · Δy = ${dyVal?.toFixed(3)}`}
+              ? `A [${cursorA.chLabel}]: (${cursorA.t.toFixed(3)}s, ${cursorA.y.toFixed(2)}) · 点击放置游标 B`
+              : `[${cursorB.chLabel}] Δt = ${dtMs?.toFixed(1)} ms · f = ${freqHz?.toFixed(2)} Hz · Δy = ${dyVal?.toFixed(3)}`}
           </span>
           {(cursorA || cursorB) && (
             <button

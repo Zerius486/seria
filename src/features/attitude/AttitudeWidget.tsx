@@ -2,8 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CustomSelect, type SelectOption } from "../../components/ui/CustomSelect";
 import { getChannelLabel, telemetryBus } from "../../lib/telemetryBus";
 import { useAppStore } from "../../stores/useAppStore";
-
-type AttitudeMode = "euler_deg" | "euler_rad" | "quat";
+import type { AttitudeMode } from "../../types/telemetry";
 
 const MODE_OPTIONS: SelectOption[] = [
   { value: "euler_deg", label: "Euler (deg)" },
@@ -65,15 +64,18 @@ const CUBE_EDGES: [number, number][] = [
 
 export function AttitudeWidget() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sizeRef = useRef<{ w: number; h: number; dpr: number }>({
+    w: 0,
+    h: 0,
+    dpr: 1,
+  });
   const theme = useAppStore((s) => s.theme);
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
+  const binding = useAppStore((s) => s.attitudeBinding);
+  const setAttitudeBinding = useAppStore((s) => s.setAttitudeBinding);
 
-  const [mode, setMode] = useState<AttitudeMode>("euler_deg");
-  const [ch0, setCh0] = useState(0);
-  const [ch1, setCh1] = useState(1);
-  const [ch2, setCh2] = useState(2);
-  const [ch3, setCh3] = useState(3);
+  const { mode, ch0, ch1, ch2, ch3 } = binding;
   const [eulerDeg, setEulerDeg] = useState<[number, number, number]>([0, 0, 0]);
 
   useEffect(() => {
@@ -83,18 +85,30 @@ export function AttitudeWidget() {
     const getVar = (k: string, fb: string) =>
       getComputedStyle(document.documentElement).getPropertyValue(k).trim() || fb;
 
-    const draw = () => {
+    const syncCanvasSize = () => {
       const rect = canvas.getBoundingClientRect();
-      if (rect.width < 20 || rect.height < 20) return;
+      if (rect.width < 20 || rect.height < 20) return false;
       const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.round(rect.width * dpr);
-      canvas.height = Math.round(rect.height * dpr);
+      const pw = Math.round(rect.width * dpr);
+      const ph = Math.round(rect.height * dpr);
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+      }
+      sizeRef.current = { w: rect.width, h: rect.height, dpr };
+      return true;
+    };
+
+    const draw = () => {
+      if (sizeRef.current.w < 20 || sizeRef.current.h < 20) {
+        if (!syncCanvasSize()) return;
+      }
+      const { w, h, dpr } = sizeRef.current;
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      ctx.scale(dpr, dpr);
-      const w = rect.width;
-      const h = rect.height;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
       const cx = w / 2;
       const cy = h / 2;
       const scale = Math.min(w, h) * 0.28;
@@ -200,8 +214,12 @@ export function AttitudeWidget() {
       }
     });
 
-    const ro = new ResizeObserver(draw);
+    const ro = new ResizeObserver(() => {
+      syncCanvasSize();
+      draw();
+    });
     ro.observe(canvas);
+    syncCanvasSize();
     draw();
 
     return () => {
@@ -221,15 +239,15 @@ export function AttitudeWidget() {
         <CustomSelect
           value={mode}
           options={MODE_OPTIONS}
-          onChange={(v) => setMode(v as AttitudeMode)}
+          onChange={(v) => setAttitudeBinding({ mode: v as AttitudeMode })}
           className="w-28"
           menuWidthClass="w-36"
         />
-        <CustomSelect value={String(ch0)} options={chOpts} onChange={(v) => setCh0(Number(v))} className="w-16" menuWidthClass="w-24" />
-        <CustomSelect value={String(ch1)} options={chOpts} onChange={(v) => setCh1(Number(v))} className="w-16" menuWidthClass="w-24" />
-        <CustomSelect value={String(ch2)} options={chOpts} onChange={(v) => setCh2(Number(v))} className="w-16" menuWidthClass="w-24" />
+        <CustomSelect value={String(ch0)} options={chOpts} onChange={(v) => setAttitudeBinding({ ch0: Number(v) })} className="w-16" menuWidthClass="w-24" />
+        <CustomSelect value={String(ch1)} options={chOpts} onChange={(v) => setAttitudeBinding({ ch1: Number(v) })} className="w-16" menuWidthClass="w-24" />
+        <CustomSelect value={String(ch2)} options={chOpts} onChange={(v) => setAttitudeBinding({ ch2: Number(v) })} className="w-16" menuWidthClass="w-24" />
         {mode === "quat" && (
-          <CustomSelect value={String(ch3)} options={chOpts} onChange={(v) => setCh3(Number(v))} className="w-16" menuWidthClass="w-24" align="right" />
+          <CustomSelect value={String(ch3)} options={chOpts} onChange={(v) => setAttitudeBinding({ ch3: Number(v) })} className="w-16" menuWidthClass="w-24" align="right" />
         )}
       </div>
 

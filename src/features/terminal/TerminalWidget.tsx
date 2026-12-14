@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import { CornerDownLeft, Search, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowDownToLine, CornerDownLeft, Download, Search, Trash2 } from "lucide-react";
 import { CustomSelect, type SelectOption } from "../../components/ui/CustomSelect";
 import { telemetryBus } from "../../lib/telemetryBus";
 import { useAppStore } from "../../stores/useAppStore";
@@ -68,7 +68,10 @@ export function TerminalWidget() {
   const clearLogs = useAppStore((s) => s.clearLogs);
   const dispatchPayload = useAppStore((s) => s.dispatchPayload);
   const setHexCaptureEnabled = useAppStore((s) => s.setHexCaptureEnabled);
+  const saveExport = useAppStore((s) => s.saveExport);
 
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [autoScroll, setAutoScroll] = useState(true);
   const [viewMode, setViewMode] = useState<ViewMode>("text");
   const [filterText, setFilterText] = useState("");
   const [hexTick, setHexTick] = useState(0);
@@ -108,6 +111,31 @@ export function TerminalWidget() {
     void hexTick;
     return formatHexRows(telemetryBus.getRawHex());
   }, [hexTick]);
+
+  useEffect(() => {
+    if (!autoScroll || !scrollContainerRef.current) return;
+    scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+  }, [filteredLogs, hexRows, viewMode, autoScroll]);
+
+  const handleContainerScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setAutoScroll(distFromBottom <= 24);
+  };
+
+  const handleExportTerminal = async () => {
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    if (viewMode === "hex") {
+      const content = hexRows.map((r) => `${r.offset}  ${r.hex}  ${r.ascii}`).join("\n");
+      await saveExport(`seria_hex_${ts}.txt`, content + "\n");
+    } else {
+      const content = filteredLogs
+        .map((l) => `[${l.ts}] [${l.level}] ${l.message}`)
+        .join("\n");
+      await saveExport(`seria_log_${ts}.txt`, content + "\n");
+    }
+  };
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -175,6 +203,41 @@ export function TerminalWidget() {
           <button
             type="button"
             onClick={() => {
+              const next = !autoScroll;
+              setAutoScroll(next);
+              if (next && scrollContainerRef.current) {
+                scrollContainerRef.current.scrollTop =
+                  scrollContainerRef.current.scrollHeight;
+              }
+            }}
+            title={autoScroll ? "自动滚底已开启" : "点击恢复自动滚底"}
+            className="h-6 inline-flex items-center gap-1 px-1.5 rounded border text-[10px] font-num cursor-pointer transition"
+            style={{
+              borderColor: autoScroll
+                ? "var(--border-strong)"
+                : "var(--border-subtle)",
+              backgroundColor: autoScroll
+                ? "var(--bg-elevated)"
+                : "var(--bg-canvas)",
+              color: autoScroll ? "var(--text-primary)" : "var(--text-muted)",
+            }}
+          >
+            <ArrowDownToLine className="w-3 h-3" />
+            <span>Auto</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleExportTerminal()}
+            title="导出当前终端内容"
+            className="h-6 w-6 flex items-center justify-center rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <Download className="w-3 h-3" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               if (viewMode === "hex") telemetryBus.clearRawHex();
               else clearLogs();
             }}
@@ -186,7 +249,11 @@ export function TerminalWidget() {
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2 font-terminal text-[11px] leading-[18px]">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleContainerScroll}
+        className="flex-1 min-h-0 overflow-y-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-2 font-terminal text-[11px] leading-[18px]"
+      >
         {viewMode === "text" ? (
           <div className="space-y-1">
             {filteredLogs.map((entry) => {

@@ -6,6 +6,7 @@ import {
   Check,
   Code2,
   Copy,
+  Flag,
   Gauge,
   LayoutGrid,
   Moon,
@@ -49,10 +50,25 @@ const BAUD_OPTIONS: SelectOption[] = [
   { value: "115200", label: "115200", description: "标准 UART" },
   { value: "230400", label: "230400" },
   { value: "460800", label: "460800" },
+  { value: "500000", label: "500000" },
   { value: "921600", label: "921600", badge: "REC", description: "推荐 1kHz+" },
+  { value: "1000000", label: "1000000", description: "1 Mbps 高速 UART" },
   { value: "1500000", label: "1500000" },
   { value: "2000000", label: "2000000", description: "高速 USB-CDC" },
+  { value: "3000000", label: "3000000" },
+  { value: "custom", label: "自定义...", description: "手动输入任意波特率" },
 ];
+
+const PRESET_BAUDS = new Set([
+  115200, 230400, 460800, 500000, 921600, 1000000, 1500000, 2000000, 3000000,
+]);
+
+function formatElapsed(ms: number): string {
+  const totalSec = Math.floor(ms / 1000);
+  const m = String(Math.floor(totalSec / 60)).padStart(2, "0");
+  const s = String(totalSec % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
 
 const PRESET_TABS: { id: PresetId; label: string }[] = [
   { id: "standard", label: "工作台" },
@@ -157,9 +173,17 @@ export function TopBar() {
   const removeWidget = useAppStore((s) => s.removeWidget);
   const estopArmed = useAppStore((s) => s.estopArmed);
   const estop = useAppStore((s) => s.estop);
+  const recording = useAppStore((s) => s.recording);
+  const recordingElapsedMs = useAppStore((s) => s.recordingElapsedMs);
+  const toggleRecording = useAppStore((s) => s.toggleRecording);
+  const addMarker = useAppStore((s) => s.addMarker);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
 
+  const [customBaudMode, setCustomBaudMode] = useState(
+    () => !PRESET_BAUDS.has(baudRate)
+  );
+  const [customBaudInput, setCustomBaudInput] = useState(() => String(baudRate));
   const [menuOpen, setMenuOpen] = useState(false);
   const [snippetOpen, setSnippetOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -316,13 +340,39 @@ export function TopBar() {
                     <RefreshCw className="w-3.5 h-3.5" />
                   </button>
                   <CustomSelect
-                    value={String(baudRate)}
+                    value={customBaudMode ? "custom" : String(baudRate)}
                     options={BAUD_OPTIONS}
-                    onChange={(v) => setBaudRate(Number(v))}
+                    onChange={(v) => {
+                      if (v === "custom") {
+                        setCustomBaudInput(String(baudRate));
+                        setCustomBaudMode(true);
+                      } else {
+                        setCustomBaudMode(false);
+                        setBaudRate(Number(v));
+                      }
+                    }}
                     disabled={connected}
-                    className="w-[90px]"
-                    menuWidthClass="w-52"
+                    className="w-[96px]"
+                    menuWidthClass="w-56"
                   />
+                  {customBaudMode && (
+                    <input
+                      type="number"
+                      min={300}
+                      max={12000000}
+                      disabled={connected}
+                      value={customBaudInput}
+                      onChange={(e) => {
+                        setCustomBaudInput(e.target.value);
+                        const parsed = Number(e.target.value);
+                        if (Number.isFinite(parsed) && parsed >= 300) {
+                          setBaudRate(Math.round(parsed));
+                        }
+                      }}
+                      title="自定义波特率"
+                      className="h-7 w-[82px] px-2 rounded-md border border-[var(--border-subtle)] focus:border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-num text-[var(--text-primary)] outline-none disabled:opacity-45"
+                    />
+                  )}
                 </>
               )}
             </>
@@ -392,6 +442,43 @@ export function TopBar() {
 
       {/* Right Actions */}
       <div className="flex items-center gap-1.5 shrink-0">
+        <button
+          type="button"
+          onClick={() => void toggleRecording()}
+          disabled={!connected && !recording}
+          title={
+            recording
+              ? "停止无损录制并保存 .mcap (Ctrl+R)"
+              : "开始后台无损录制 .mcap (Ctrl+R)"
+          }
+          className="h-7 inline-flex items-center gap-1.5 px-2 rounded-md border text-xs font-num font-medium cursor-pointer transition disabled:opacity-40"
+          style={{
+            borderColor: recording ? "var(--danger)" : "var(--border-subtle)",
+            backgroundColor: recording ? "var(--danger-soft)" : "var(--bg-elevated)",
+            color: recording ? "var(--danger)" : "var(--text-secondary)",
+          }}
+        >
+          <span
+            className={`w-2 h-2 rounded-full ${recording ? "animate-pulse" : ""}`}
+            style={{
+              backgroundColor: recording ? "var(--danger)" : "var(--text-muted)",
+            }}
+          />
+          <span>{recording ? formatElapsed(recordingElapsedMs) : "REC"}</span>
+        </button>
+
+        {recording && (
+          <button
+            type="button"
+            onClick={() => void addMarker("marker", "")}
+            title="添加事件标记 Tag (快捷键 M)"
+            className="h-7 inline-flex items-center gap-1 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-num text-[var(--text-primary)] cursor-pointer transition"
+          >
+            <Flag className="w-3 h-3 text-[var(--accent)]" />
+            <span className="hidden sm:inline">Tag</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={togglePause}

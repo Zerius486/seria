@@ -1,4 +1,4 @@
-import { Camera, Trash2 } from "lucide-react";
+import { Camera, RotateCcw, Trash2 } from "lucide-react";
 import { CustomSelect, type SelectOption } from "../../components/ui/CustomSelect";
 import { getChannelLabel } from "../../lib/telemetryBus";
 import { useAppStore } from "../../stores/useAppStore";
@@ -8,6 +8,7 @@ export function MetricsWidget() {
   const snapshots = useAppStore((s) => s.snapshots);
   const recordSnapshot = useAppStore((s) => s.recordSnapshot);
   const clearSnapshots = useAppStore((s) => s.clearSnapshots);
+  const resetMetricsStats = useAppStore((s) => s.resetMetricsStats);
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
   const refCh = useAppStore((s) => s.metricsRefChannel);
@@ -98,6 +99,14 @@ export function MetricsWidget() {
           menuWidthClass="w-32"
           align="right"
         />
+        <button
+          type="button"
+          onClick={() => void resetMetricsStats()}
+          title="重置当前误差与阶跃统计窗口"
+          className="h-7 w-7 flex items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition shrink-0"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+        </button>
       </div>
 
       <div className="grid grid-cols-2 gap-2 shrink-0">

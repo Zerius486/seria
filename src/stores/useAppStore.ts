@@ -1,20 +1,27 @@
 import { create } from "zustand";
 import type { Layout, LayoutItem } from "react-grid-layout";
 import {
+  addRecordMarker,
   connectPort,
   disconnectPort,
+  exportMcapToCsv,
+  getRecordingStatus,
   isTauriRuntime,
   listPorts,
+  resetMetrics,
   saveExportFile,
   sendPayload,
   setControlSignals,
   setFftConfig,
   setHexCapture,
   setMetricsChannels,
+  startRecording,
+  stopRecording,
   triggerEstop,
 } from "../lib/ipc";
 import { MAX_RAW_CHANNELS, telemetryBus } from "../lib/telemetryBus";
 import type {
+  AttitudeBinding,
   ChecksumKind,
   ControlMetrics,
   CustomSliderDef,
@@ -24,7 +31,12 @@ import type {
   PortInfo,
   PresetId,
   QuickCommandDef,
+  RecordingSummary,
   ScopeWidgetId,
+  SerialDataBits,
+  SerialFlowControl,
+  SerialParity,
+  SerialStopBits,
   SourceKind,
   StreamProtocol,
   StructSchema,
@@ -93,6 +105,10 @@ interface PersistedWorkspace {
   protocol: StreamProtocol;
   networkEndpoint: string;
   baudRate: number;
+  dataBits: SerialDataBits;
+  parity: SerialParity;
+  stopBits: SerialStopBits;
+  flowControl: SerialFlowControl;
   timebaseMode: TimebaseMode;
   sampleRateHz: number;
   timestampChannel: number;
@@ -100,14 +116,17 @@ interface PersistedWorkspace {
   regexPattern: string;
   structSchema: StructSchema;
   channelAliases: Record<number, string>;
+  channelUnits: Record<number, string>;
   derivedChannels: DerivedChannelDef[];
   scopeBindings: Record<ScopeWidgetId, number[]>;
   metricsRefChannel: number;
   metricsActualChannel: number;
   fftChannel: number;
   fftWindowSize: number;
+  attitudeBinding: AttitudeBinding;
   estopPayload: string;
   estopMode: "text" | "hex";
+  sessionsDir: string;
   activePreset: PresetId;
   layout: LayoutItem[];
   customSliders: CustomSliderDef[];
@@ -132,6 +151,10 @@ function saveWorkspace(state: AppState) {
       protocol: state.protocol,
       networkEndpoint: state.networkEndpoint,
       baudRate: state.baudRate,
+      dataBits: state.dataBits,
+      parity: state.parity,
+      stopBits: state.stopBits,
+      flowControl: state.flowControl,
       timebaseMode: state.timebaseMode,
       sampleRateHz: state.sampleRateHz,
       timestampChannel: state.timestampChannel,
@@ -139,14 +162,17 @@ function saveWorkspace(state: AppState) {
       regexPattern: state.regexPattern,
       structSchema: state.structSchema,
       channelAliases: state.channelAliases,
+      channelUnits: state.channelUnits,
       derivedChannels: state.derivedChannels,
       scopeBindings: state.scopeBindings,
       metricsRefChannel: state.metricsRefChannel,
       metricsActualChannel: state.metricsActualChannel,
       fftChannel: state.fftChannel,
       fftWindowSize: state.fftWindowSize,
+      attitudeBinding: state.attitudeBinding,
       estopPayload: state.estopPayload,
       estopMode: state.estopMode,
+      sessionsDir: state.sessionsDir,
       activePreset: state.activePreset,
       layout: state.layout,
       customSliders: state.customSliders,
@@ -160,6 +186,14 @@ function saveWorkspace(state: AppState) {
 
 let logCounter = 1;
 let lastUiStatsUpdate = 0;
+let recordPollTimer: number | null = null;
+
+function stopRecordPoller() {
+  if (recordPollTimer !== null) {
+    window.clearInterval(recordPollTimer);
+    recordPollTimer = null;
+  }
+}
 
 function formatNow(): string {
   const d = new Date();
@@ -174,12 +208,24 @@ interface AppState {
   ports: PortInfo[];
   selectedPort: string;
   baudRate: number;
+  dataBits: SerialDataBits;
+  parity: SerialParity;
+  stopBits: SerialStopBits;
+  flowControl: SerialFlowControl;
   connected: boolean;
   reconnecting: boolean;
   connecting: boolean;
   paused: boolean;
   estopArmed: boolean;
+  estopSeq: number;
   errorMessage: string | null;
+
+  recording: boolean;
+  recordingFrames: number;
+  recordingMarkers: number;
+  recordingElapsedMs: number;
+  lastRecording: RecordingSummary | null;
+  sessionsDir: string;
 
   timebaseMode: TimebaseMode;
   sampleRateHz: number;
@@ -194,6 +240,7 @@ interface AppState {
 
   channelCount: number;
   channelAliases: Record<number, string>;
+  channelUnits: Record<number, string>;
   derivedChannels: DerivedChannelDef[];
   scopeBindings: Record<ScopeWidgetId, number[]>;
   metricsRefChannel: number;
@@ -202,6 +249,7 @@ interface AppState {
   fftChannel: number;
   fftWindowSize: number;
   hexCapture: boolean;
+  attitudeBinding: AttitudeBinding;
 
   customSliders: CustomSliderDef[];
   quickCommands: QuickCommandDef[];
@@ -230,9 +278,16 @@ interface AppState {
   refreshPorts: () => Promise<void>;
   setSelectedPort: (port: string) => void;
   setBaudRate: (baud: number) => void;
+  setSerialFraming: (partial: {
+    dataBits?: SerialDataBits;
+    parity?: SerialParity;
+    stopBits?: SerialStopBits;
+    flowControl?: SerialFlowControl;
+  }) => void;
   connect: () => Promise<void>;
   disconnect: () => Promise<void>;
   togglePause: () => void;
+  clearWaveform: () => void;
   clearError: () => void;
 
   setTimebaseConfig: (partial: {
@@ -244,12 +299,20 @@ interface AppState {
     structSchema?: StructSchema;
     estopPayload?: string;
     estopMode?: "text" | "hex";
+    sessionsDir?: string;
   }) => void;
 
   toggleDtr: () => Promise<void>;
   toggleRts: () => Promise<void>;
   setFftParams: (channel: number, windowSize: number, enabled?: boolean) => Promise<void>;
   setHexCaptureEnabled: (enabled: boolean) => Promise<void>;
+  resetMetricsStats: () => Promise<void>;
+  setAttitudeBinding: (partial: Partial<AttitudeBinding>) => void;
+
+  toggleRecording: () => Promise<void>;
+  addMarker: (label?: string, note?: string) => Promise<void>;
+  exportLastRecordingCsv: () => Promise<void>;
+  dismissLastRecording: () => void;
 
   applyPreset: (preset: PresetId) => void;
   setLayout: (next: Layout) => void;
@@ -259,6 +322,7 @@ interface AppState {
   toggleScopeChannel: (scopeId: ScopeWidgetId, chIdx: number) => void;
   setMetricsBinding: (refCh: number, actualCh: number) => Promise<void>;
   setChannelAlias: (chIdx: number, alias: string) => void;
+  setChannelUnit: (chIdx: number, unit: string) => void;
   upsertDerivedChannel: (def: DerivedChannelDef) => void;
   removeDerivedChannel: (id: number) => void;
 
@@ -309,12 +373,24 @@ export const useAppStore = create<AppState>((set, get) => ({
   ],
   selectedPort: "MOCK://demo-6ch-1khz",
   baudRate: persisted.baudRate ?? 921600,
+  dataBits: persisted.dataBits ?? 8,
+  parity: persisted.parity ?? "none",
+  stopBits: persisted.stopBits ?? 1,
+  flowControl: persisted.flowControl ?? "none",
   connected: false,
   reconnecting: false,
   connecting: false,
   paused: false,
   estopArmed: false,
+  estopSeq: 0,
   errorMessage: null,
+
+  recording: false,
+  recordingFrames: 0,
+  recordingMarkers: 0,
+  recordingElapsedMs: 0,
+  lastRecording: null,
+  sessionsDir: persisted.sessionsDir ?? "",
 
   timebaseMode: persisted.timebaseMode ?? "fixed_rate",
   sampleRateHz: persisted.sampleRateHz ?? 1000,
@@ -329,6 +405,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   channelCount: 6,
   channelAliases: persisted.channelAliases ?? {},
+  channelUnits: persisted.channelUnits ?? {},
   derivedChannels: initialDerived,
   scopeBindings: persisted.scopeBindings ?? {
     scope_1: [0, 1, 2],
@@ -340,6 +417,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   fftChannel: persisted.fftChannel ?? 0,
   fftWindowSize: persisted.fftWindowSize ?? 1024,
   hexCapture: false,
+  attitudeBinding: persisted.attitudeBinding ?? {
+    mode: "euler_deg",
+    ch0: 0,
+    ch1: 1,
+    ch2: 2,
+    ch3: 3,
+  },
 
   customSliders: persisted.customSliders ?? [],
   quickCommands: persisted.quickCommands ?? [],
@@ -361,7 +445,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       id: logCounter++,
       ts: formatNow(),
       level: "INFO",
-      message: "seria v1.0.0 ready · Ctrl+K for command palette",
+      message: "seria v1.1.0 ready · Ctrl+K for command palette",
     },
   ],
 
@@ -457,6 +541,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     saveWorkspace(get());
   },
 
+  setSerialFraming: (partial) => {
+    set(partial);
+    saveWorkspace(get());
+  },
+
   connect: async () => {
     const state = get();
     if (!isTauriRuntime()) {
@@ -503,6 +592,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           sourceKind: state.sourceKind,
           endpoint,
           baudRate: state.baudRate,
+          dataBits: state.dataBits,
+          parity: state.parity,
+          stopBits: state.stopBits,
+          flowControl: state.flowControl,
           protocol: state.sourceKind === "mock" ? "just_float" : state.protocol,
           timebaseMode: state.timebaseMode,
           sampleRateHz: state.sampleRateHz,
@@ -542,10 +635,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           } else if (ev.kind === "log") {
             get().pushLog(ev.level, ev.message);
           } else if (ev.kind === "disconnected") {
+            stopRecordPoller();
             get().pushLog("ERR", ev.reason);
             set({
               connected: false,
               reconnecting: false,
+              recording: false,
               frameRateHz: 0,
               renderFps: 0,
               rxBytesPerSec: 0,
@@ -570,6 +665,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   disconnect: async () => {
     if (!isTauriRuntime()) return;
+    stopRecordPoller();
     try {
       await disconnectPort();
       get().pushLog("INFO", "Stream closed");
@@ -577,6 +673,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         connected: false,
         reconnecting: false,
+        recording: false,
+        recordingFrames: 0,
+        recordingMarkers: 0,
+        recordingElapsedMs: 0,
         frameRateHz: 0,
         renderFps: 0,
         rxBytesPerSec: 0,
@@ -588,6 +688,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     const next = !get().paused;
     telemetryBus.paused = next;
     set({ paused: next });
+  },
+
+  clearWaveform: () => {
+    telemetryBus.clear();
+    get().pushLog("INFO", "Waveform buffer cleared");
   },
 
   clearError: () => set({ errorMessage: null }),
@@ -643,6 +748,139 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
   },
+
+  resetMetricsStats: async () => {
+    set({ metrics: EMPTY_METRICS });
+    if (isTauriRuntime()) {
+      try {
+        await resetMetrics();
+        get().pushLog("INFO", "Control metrics window reset");
+      } catch (err) {
+        get().pushLog("ERR", String(err));
+      }
+    }
+  },
+
+  setAttitudeBinding: (partial) => {
+    set({
+      attitudeBinding: {
+        ...get().attitudeBinding,
+        ...partial,
+      },
+    });
+    saveWorkspace(get());
+  },
+
+  toggleRecording: async () => {
+    if (!isTauriRuntime()) {
+      set({
+        errorMessage: "仅桌面端支持后台无损录包 (.mcap)，请通过 `pnpm tauri:dev` 运行。",
+      });
+      return;
+    }
+    const state = get();
+    if (!state.recording) {
+      if (!state.connected) {
+        set({ errorMessage: "请先连接数据源再开始录制。" });
+        return;
+      }
+      const endpoint =
+        state.sourceKind === "udp" ||
+        state.sourceKind === "tcp_server" ||
+        state.sourceKind === "tcp_client"
+          ? state.networkEndpoint.trim()
+          : state.selectedPort;
+      const channels = Array.from({ length: state.channelCount }, (_, i) => ({
+        index: i,
+        alias: state.channelAliases[i]?.trim() || "",
+        unit: state.channelUnits[i]?.trim() || "",
+      }));
+      try {
+        await startRecording({
+          outputDir: state.sessionsDir.trim() || undefined,
+          sourceKind: state.sourceKind,
+          endpoint,
+          protocol: state.sourceKind === "mock" ? "just_float" : state.protocol,
+          timebaseMode: state.timebaseMode,
+          nominalRateHz: state.sampleRateHz,
+          channels,
+        });
+        set({
+          recording: true,
+          recordingFrames: 0,
+          recordingMarkers: 0,
+          recordingElapsedMs: 0,
+        });
+        get().pushLog("OK", "REC started (.mcap lossless capture)");
+        stopRecordPoller();
+        recordPollTimer = window.setInterval(async () => {
+          try {
+            const st = await getRecordingStatus();
+            if (st.active) {
+              set({
+                recordingFrames: st.frames,
+                recordingMarkers: st.markers,
+                recordingElapsedMs: st.elapsedMs,
+              });
+            }
+          } catch {
+            // ignore transient poll error
+          }
+        }, 500);
+      } catch (err) {
+        get().pushLog("ERR", String(err));
+        set({ errorMessage: String(err) });
+      }
+    } else {
+      stopRecordPoller();
+      try {
+        const summary = await stopRecording();
+        set({
+          recording: false,
+          recordingFrames: summary.frames,
+          recordingMarkers: summary.markers,
+          recordingElapsedMs: Math.round(summary.durationMs),
+          lastRecording: summary,
+        });
+        const gapCount = summary.quality.gapSegments.length;
+        const dropCount =
+          summary.quality.decoderDroppedFrames +
+          summary.quality.recorderDroppedFrames;
+        get().pushLog(
+          "OK",
+          `REC saved (${summary.frames} frames, ${summary.markers} tags, drop=${dropCount}, gaps=${gapCount}) -> ${summary.mcapPath}`
+        );
+      } catch (err) {
+        set({ recording: false });
+        get().pushLog("ERR", String(err));
+      }
+    }
+  },
+
+  addMarker: async (label = "marker", note = "") => {
+    if (!isTauriRuntime() || !get().recording) return;
+    try {
+      const m = await addRecordMarker(label, note);
+      set({ recordingMarkers: get().recordingMarkers + 1 });
+      get().pushLog("OK", `Tag [${m.label}] @ ${(m.tMs / 1000).toFixed(3)}s`);
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+    }
+  },
+
+  exportLastRecordingCsv: async () => {
+    const last = get().lastRecording;
+    if (!last || !isTauriRuntime()) return;
+    try {
+      const csvPath = await exportMcapToCsv(last.mcapPath);
+      get().pushLog("OK", `Exported full CSV -> ${csvPath}`);
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+      set({ errorMessage: String(err) });
+    }
+  },
+
+  dismissLastRecording: () => set({ lastRecording: null }),
 
   applyPreset: (preset) => {
     set({
@@ -722,6 +960,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     saveWorkspace(get());
   },
 
+  setChannelUnit: (chIdx, unit) => {
+    set({
+      channelUnits: {
+        ...get().channelUnits,
+        [chIdx]: unit,
+      },
+    });
+    saveWorkspace(get());
+  },
+
   upsertDerivedChannel: (def) => {
     const others = get().derivedChannels.filter((d) => d.id !== def.id);
     const next = [...others, def].sort((a, b) => a.id - b.id);
@@ -771,8 +1019,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   estop: async () => {
-    const { estopPayload, estopMode, connected, pushLog } = get();
-    set({ estopArmed: true });
+    const { estopPayload, estopMode, connected, pushLog, estopSeq } = get();
+    set({ estopArmed: true, estopSeq: estopSeq + 1 });
     if (connected && isTauriRuntime()) {
       try {
         await triggerEstop(estopPayload, estopMode);
@@ -838,9 +1086,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   pushLog: (level, message) => {
     set({
       logs: [
-        { id: logCounter++, ts: formatNow(), level, message },
         ...get().logs,
-      ].slice(0, 120),
+        { id: logCounter++, ts: formatNow(), level, message },
+      ].slice(-1000),
     });
   },
 
@@ -850,12 +1098,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get();
     return JSON.stringify(
       {
-        version: "1.0.0",
+        version: "1.1.0",
         theme: s.theme,
         sourceKind: s.sourceKind,
         protocol: s.protocol,
         networkEndpoint: s.networkEndpoint,
         baudRate: s.baudRate,
+        dataBits: s.dataBits,
+        parity: s.parity,
+        stopBits: s.stopBits,
+        flowControl: s.flowControl,
         timebaseMode: s.timebaseMode,
         sampleRateHz: s.sampleRateHz,
         timestampChannel: s.timestampChannel,
@@ -863,14 +1115,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         regexPattern: s.regexPattern,
         structSchema: s.structSchema,
         channelAliases: s.channelAliases,
+        channelUnits: s.channelUnits,
         derivedChannels: s.derivedChannels,
         scopeBindings: s.scopeBindings,
         metricsRefChannel: s.metricsRefChannel,
         metricsActualChannel: s.metricsActualChannel,
         fftChannel: s.fftChannel,
         fftWindowSize: s.fftWindowSize,
+        attitudeBinding: s.attitudeBinding,
         estopPayload: s.estopPayload,
         estopMode: s.estopMode,
+        sessionsDir: s.sessionsDir,
         activePreset: s.activePreset,
         layout: s.layout,
         customSliders: s.customSliders,
@@ -892,6 +1147,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         protocol: parsed.protocol ?? get().protocol,
         networkEndpoint: parsed.networkEndpoint ?? get().networkEndpoint,
         baudRate: parsed.baudRate ?? get().baudRate,
+        dataBits: parsed.dataBits ?? get().dataBits,
+        parity: parsed.parity ?? get().parity,
+        stopBits: parsed.stopBits ?? get().stopBits,
+        flowControl: parsed.flowControl ?? get().flowControl,
         timebaseMode: parsed.timebaseMode ?? get().timebaseMode,
         sampleRateHz: parsed.sampleRateHz ?? get().sampleRateHz,
         timestampChannel: parsed.timestampChannel ?? get().timestampChannel,
@@ -899,6 +1158,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         regexPattern: parsed.regexPattern ?? get().regexPattern,
         structSchema: parsed.structSchema ?? get().structSchema,
         channelAliases: parsed.channelAliases ?? get().channelAliases,
+        channelUnits: parsed.channelUnits ?? get().channelUnits,
         derivedChannels: derived,
         scopeBindings: parsed.scopeBindings ?? get().scopeBindings,
         metricsRefChannel: parsed.metricsRefChannel ?? get().metricsRefChannel,
@@ -906,8 +1166,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           parsed.metricsActualChannel ?? get().metricsActualChannel,
         fftChannel: parsed.fftChannel ?? get().fftChannel,
         fftWindowSize: parsed.fftWindowSize ?? get().fftWindowSize,
+        attitudeBinding: parsed.attitudeBinding ?? get().attitudeBinding,
         estopPayload: parsed.estopPayload ?? get().estopPayload,
         estopMode: parsed.estopMode ?? get().estopMode,
+        sessionsDir: parsed.sessionsDir ?? get().sessionsDir,
         activePreset: parsed.activePreset ?? get().activePreset,
         layout: Array.isArray(parsed.layout) ? parsed.layout : get().layout,
         customSliders: parsed.customSliders ?? get().customSliders,

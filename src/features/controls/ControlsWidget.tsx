@@ -124,10 +124,13 @@ export function ControlsWidget() {
   const updateCustomSlider = useAppStore((s) => s.updateCustomSlider);
   const removeCustomSlider = useAppStore((s) => s.removeCustomSlider);
   const dispatchPayload = useAppStore((s) => s.dispatchPayload);
+  const estopSeq = useAppStore((s) => s.estopSeq);
+  const connected = useAppStore((s) => s.connected);
 
   const [tab, setTab] = useState<DeckTab>("commands");
   const [activeLoops, setActiveLoops] = useState<Record<string, boolean>>({});
   const timersRef = useRef<Record<string, number>>({});
+  const prevEstopSeqRef = useRef(estopSeq);
 
   const [cmdFormOpen, setCmdFormOpen] = useState(false);
   const [cmdName, setCmdName] = useState("");
@@ -156,6 +159,23 @@ export function ControlsWidget() {
       Object.values(timersRef.current).forEach((id) => window.clearInterval(id));
     };
   }, []);
+
+  useEffect(() => {
+    if (estopSeq !== prevEstopSeqRef.current) {
+      prevEstopSeqRef.current = estopSeq;
+      Object.values(timersRef.current).forEach((id) => window.clearInterval(id));
+      timersRef.current = {};
+      setActiveLoops({});
+    }
+  }, [estopSeq]);
+
+  useEffect(() => {
+    if (!connected) {
+      Object.values(timersRef.current).forEach((id) => window.clearInterval(id));
+      timersRef.current = {};
+      setActiveLoops({});
+    }
+  }, [connected]);
 
   const toggleLoop = (id: string) => {
     const cmd = quickCommands.find((c) => c.id === id);

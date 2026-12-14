@@ -26,8 +26,16 @@ export function CommandPalette() {
   const removeWidget = useAppStore((s) => s.removeWidget);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const estop = useAppStore((s) => s.estop);
+  const recording = useAppStore((s) => s.recording);
+  const toggleRecording = useAppStore((s) => s.toggleRecording);
+  const addMarker = useAppStore((s) => s.addMarker);
+  const lastRecording = useAppStore((s) => s.lastRecording);
+  const exportLastRecordingCsv = useAppStore((s) => s.exportLastRecordingCsv);
+  const clearWaveform = useAppStore((s) => s.clearWaveform);
+  const resetMetricsStats = useAppStore((s) => s.resetMetricsStats);
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
+  const channelUnits = useAppStore((s) => s.channelUnits);
   const derivedChannels = useAppStore((s) => s.derivedChannels);
   const saveExport = useAppStore((s) => s.saveExport);
 
@@ -56,6 +64,44 @@ export function CommandPalette() {
         run: () => togglePause(),
       },
       {
+        id: "rec",
+        label: recording ? "停止无损录包 (.mcap)" : "开始后台无损录包 (.mcap)",
+        hint: "Ctrl+R",
+        run: () => void toggleRecording(),
+      },
+      ...(recording
+        ? [
+            {
+              id: "marker",
+              label: "添加录包事件标记 (Marker Tag)",
+              hint: "M",
+              run: () => void addMarker("marker", ""),
+            },
+          ]
+        : []),
+      ...(lastRecording
+        ? [
+            {
+              id: "export-mcap-csv",
+              label: `导出上次录包为完整 CSV (${lastRecording.frames} 帧)`,
+              hint: "Export",
+              run: () => void exportLastRecordingCsv(),
+            },
+          ]
+        : []),
+      {
+        id: "clear-wave",
+        label: "清空示波器波形缓冲",
+        hint: "Scope",
+        run: () => clearWaveform(),
+      },
+      {
+        id: "reset-metrics",
+        label: "重置实时误差与阶跃统计",
+        hint: "Metrics",
+        run: () => void resetMetricsStats(),
+      },
+      {
         id: "settings",
         label: "打开工作区与协议设置",
         hint: "Settings",
@@ -73,7 +119,12 @@ export function CommandPalette() {
         hint: "Export",
         run: () => {
           const chs = Array.from({ length: channelCount }, (_, i) => i);
-          const csv = telemetryBus.exportCsv(chs, channelAliases, derivedChannels);
+          const csv = telemetryBus.exportCsv(
+            chs,
+            channelAliases,
+            derivedChannels,
+            channelUnits
+          );
           const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
           void saveExport(`seria_all_${ts}.csv`, csv);
         },
@@ -123,13 +174,21 @@ export function CommandPalette() {
   }, [
     connected,
     paused,
+    recording,
+    lastRecording,
     layout,
     channelCount,
     channelAliases,
+    channelUnits,
     derivedChannels,
     connect,
     disconnect,
     togglePause,
+    toggleRecording,
+    addMarker,
+    exportLastRecordingCsv,
+    clearWaveform,
+    resetMetricsStats,
     setSettingsOpen,
     toggleTheme,
     saveExport,

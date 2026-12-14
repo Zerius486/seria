@@ -42,10 +42,29 @@ export interface StructSchema {
 
 export type TimebaseMode = "fixed_rate" | "host_time" | "channel";
 
+export type SerialDataBits = 7 | 8;
+export type SerialParity = "none" | "odd" | "even";
+export type SerialStopBits = 1 | 2;
+export type SerialFlowControl = "none" | "software" | "hardware";
+
+export type AttitudeMode = "euler_deg" | "euler_rad" | "quat";
+
+export interface AttitudeBinding {
+  mode: AttitudeMode;
+  ch0: number;
+  ch1: number;
+  ch2: number;
+  ch3: number;
+}
+
 export interface ConnectConfig {
   sourceKind: SourceKind;
   endpoint: string;
   baudRate: number;
+  dataBits: SerialDataBits;
+  parity: SerialParity;
+  stopBits: SerialStopBits;
+  flowControl: SerialFlowControl;
   protocol: StreamProtocol;
   timebaseMode: TimebaseMode;
   sampleRateHz: number;
@@ -191,6 +210,66 @@ export interface LogEntry {
   ts: string;
   level: string;
   message: string;
+}
+
+export interface ChannelMetaInfo {
+  index: number;
+  alias: string;
+  unit: string;
+}
+
+export interface RecordStartConfig {
+  outputDir?: string;
+  label?: string;
+  sourceKind: string;
+  endpoint: string;
+  protocol: string;
+  timebaseMode: string;
+  nominalRateHz: number;
+  channels: ChannelMetaInfo[];
+}
+
+export interface GapSegment {
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+}
+
+export interface CaptureQuality {
+  totalFrames: number;
+  decoderDroppedFrames: number;
+  recorderDroppedFrames: number;
+  actualRateHz: number;
+  dtMeanMs: number;
+  dtMaxMs: number;
+  dtJitterStdMs: number;
+  gapSegments: GapSegment[];
+}
+
+export interface RecordMarker {
+  tMs: number;
+  label: string;
+  note: string;
+}
+
+export interface RecordingStatus {
+  active: boolean;
+  sessionDir: string | null;
+  mcapPath: string | null;
+  frames: number;
+  markers: number;
+  dropped: number;
+  elapsedMs: number;
+}
+
+export interface RecordingSummary {
+  sessionDir: string;
+  mcapPath: string;
+  metaPath: string;
+  frames: number;
+  durationMs: number;
+  markers: number;
+  quality: CaptureQuality;
 }
 
 export type GridLayoutArray = Layout;

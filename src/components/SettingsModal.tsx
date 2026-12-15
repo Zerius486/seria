@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { Download, Plus, Trash2, Upload, X } from "lucide-react";
+import { Check, Copy, Download, Plus, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 import { CustomSelect, type SelectOption } from "./ui/CustomSelect";
 import { Switch } from "./ui/Switch";
 import { useAppStore } from "../stores/useAppStore";
 import type {
+  AgentTxPolicy,
   ChecksumKind,
   Endianness,
   SerialDataBits,
@@ -14,7 +15,20 @@ import type {
   TimebaseMode,
 } from "../types/telemetry";
 
-type SettingsTab = "protocol" | "timebase" | "channels" | "profile";
+const MCP_CONFIG_SNIPPET = `{
+  "mcpServers": {
+    "seria": {
+      "command": "seria",
+      "args": ["--mcp"]
+    }
+  }
+}`;
+
+const AGENT_POLICY_OPTIONS: SelectOption[] = [
+  { value: "disabled", label: "仅只读观测 (默认安全)", description: "允许读取原始数据与录包，禁止串口下发" },
+  { value: "confirm", label: "白名单 + 人工确认", description: "调节白名单滑块/指令前在顶栏弹窗确认" },
+  { value: "whitelist_auto", label: "白名单自动下发", description: "受上下限、单步与冷却护栏限制自动发送" },
+];
 
 const FIELD_TYPES: SelectOption[] = [
   { value: "u8", label: "u8" },
@@ -109,10 +123,25 @@ export function SettingsModal() {
   const importWorkspaceJson = useAppStore((s) => s.importWorkspaceJson);
   const saveExport = useAppStore((s) => s.saveExport);
 
-  const [tab, setTab] = useState<SettingsTab>("protocol");
+  const tab = useAppStore((s) => s.settingsTab);
+  const setTab = useAppStore((s) => s.setSettingsTab);
+  const agentBridgeConfig = useAppStore((s) => s.agentBridgeConfig);
+  const agentBridgeStatus = useAppStore((s) => s.agentBridgeStatus);
+  const updateAgentBridgeConfig = useAppStore((s) => s.updateAgentBridgeConfig);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+  const [mcpCopied, setMcpCopied] = useState(false);
 
   if (!open) return null;
+
+  const copyMcpSnippet = async () => {
+    try {
+      await navigator.clipboard.writeText(MCP_CONFIG_SNIPPET);
+      setMcpCopied(true);
+      setTimeout(() => setMcpCopied(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const updateField = (idx: number, patch: Partial<typeof structSchema.fields[number]>) => {
     const next = structSchema.fields.map((f, i) => (i === idx ? { ...f, ...patch } : f));
@@ -198,6 +227,7 @@ export function SettingsModal() {
                   { id: "protocol", label: "协议拆包" },
                   { id: "timebase", label: "时基与连接" },
                   { id: "channels", label: "通道与派生" },
+                  { id: "agent", label: "Agent 桥接" },
                   { id: "profile", label: "工程档案" },
                 ] as const
               ).map((t) => (
@@ -631,6 +661,147 @@ export function SettingsModal() {
                     </button>
                   </div>
                 ))}
+              </div>
+            </div>
+          )}
+
+          {tab === "agent" && (
+            <div className="space-y-3">
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between gap-3">
+                <div>
+                  <div className="font-medium text-[var(--text-primary)]">
+                    本地 MCP / Agent 调试桥接 (127.0.0.1)
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    仅监听本机回环并使用随机 Bearer Token，使外部 AI Agent 无需抢占串口即可实时观测与编排录包。
+                  </div>
+                </div>
+                <Switch
+                  checked={agentBridgeConfig.enabled}
+                  onChange={(v) => void updateAgentBridgeConfig({ enabled: v })}
+                />
+              </div>
+
+              {agentBridgeStatus?.estopLocked && (
+                <div className="p-2.5 rounded-lg border border-[var(--danger)]/45 bg-[var(--danger-soft)] flex items-center gap-2 text-[11px] text-[var(--danger)]">
+                  <ShieldAlert className="w-4 h-4 shrink-0" />
+                  <span>
+                    已由 E-STOP 触发硬件安全熔断并锁死 Agent 下发；请在下方重新选择策略以人工解锁。
+                  </span>
+                </div>
+              )}
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                  <div className="sm:col-span-2 space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">
+                      硬件下发安全策略
+                    </label>
+                    <CustomSelect
+                      value={agentBridgeConfig.txPolicy}
+                      options={AGENT_POLICY_OPTIONS}
+                      onChange={(v) =>
+                        void updateAgentBridgeConfig({ txPolicy: v as AgentTxPolicy })
+                      }
+                      className="w-full"
+                      menuWidthClass="w-80"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">
+                      回环端口 (状态:{" "}
+                      <span
+                        style={{
+                          color: agentBridgeStatus?.running
+                            ? "var(--success)"
+                            : "var(--text-muted)",
+                        }}
+                      >
+                        {agentBridgeStatus?.running ? "运行中" : "已停止"}
+                      </span>
+                      )
+                    </label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={agentBridgeConfig.port}
+                      onChange={(e) => {
+                        const p = Math.max(1024, Math.min(65535, Number(e.target.value) || 17420));
+                        void updateAgentBridgeConfig({ port: p });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">
+                      单步最大变动比例 (% 量程)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={Math.round(agentBridgeConfig.maxStepRatio * 100)}
+                      onChange={(e) => {
+                        const pct = Math.max(1, Math.min(100, Number(e.target.value) || 25));
+                        void updateAgentBridgeConfig({ maxStepRatio: pct / 100 });
+                      }}
+                      className="w-full px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">
+                      最小发送冷却 (ms)
+                    </label>
+                    <input
+                      type="number"
+                      min={50}
+                      max={10000}
+                      value={agentBridgeConfig.minCooldownMs}
+                      onChange={(e) => {
+                        const ms = Math.max(50, Math.min(10000, Number(e.target.value) || 300));
+                        void updateAgentBridgeConfig({ minCooldownMs: ms });
+                      }}
+                      className="w-full px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <div className="font-medium text-[var(--text-primary)]">
+                      MCP 客户端接入配置 (单二进制 stdio)
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      将下方配置添加到 Antigravity / Claude Code / Codex 的 mcpServers 中即可直接参与调试。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyMcpSnippet()}
+                    className="h-7 inline-flex items-center gap-1 px-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] cursor-pointer"
+                  >
+                    {mcpCopied ? (
+                      <>
+                        <Check className="w-3 h-3 text-[var(--success)]" />
+                        <span>已复制</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>复制配置</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="p-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-[11px] leading-4 text-[var(--text-secondary)] overflow-x-auto select-all">
+                  {MCP_CONFIG_SNIPPET}
+                </pre>
               </div>
             </div>
           )}

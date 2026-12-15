@@ -41,6 +41,24 @@ while True:
 - `Space`：暂停 / 恢复示波器与数据流刷新
 - 鼠标框选示波器：局部 X 轴缩放；双击画布恢复实时窗口
 
+## Agent / MCP 实时调试接入
+
+`seria` 内置轻量级本机回环 Bridge（`127.0.0.1:17420` + 随机 Bearer Token）与单二进制 MCP stdio 入口（`seria --mcp`），使外部 AI Agent 无需抢占硬件串口即可协同调试：
+
+```json
+{
+  "mcpServers": {
+    "seria": {
+      "command": "seria",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+- **采集与原始观测工具**：`seria_get_status`、`seria_get_logs`、`seria_get_raw_window`（未降采样原始采样窗口）、`seria_get_raw_hex`（原始 RX 字节流）、`seria_dump_snapshot`（导出 `.csv`/`.mcap`/`.bin` 供 Python/分析应用全量处理）、`seria_list_sessions`（支持离线扫描 `~/SeriaSessions`）、`seria_record_capture`（支持 `start` / `stop` / `marker` / `capture_for`）。
+- **白名单受控下发**：`seria_set_slider` / `seria_run_command` 仅允许调用用户在工作台配置的白名单滑块与快捷指令，默认只读禁止发送，支持「人工弹窗确认」与单步比例/冷却护栏，触发 `E-STOP` 立即熔断上锁。
+
 ## 开发与打包
 
 ### Linux（openSUSE Tumbleweed 示例）

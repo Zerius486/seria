@@ -272,4 +272,33 @@ export interface RecordingSummary {
   quality: CaptureQuality;
 }
 
+export type AgentTxPolicy = "disabled" | "confirm" | "whitelist_auto";
+export type SettingsTab = "protocol" | "timebase" | "channels" | "agent" | "profile";
+
+export interface AgentBridgeConfig {
+  enabled: boolean;
+  port: number;
+  txPolicy: AgentTxPolicy;
+  maxStepRatio: number;
+  minCooldownMs: number;
+}
+
+export interface PendingAgentAction {
+  id: string;
+  kind: string;
+  targetName: string;
+  currentVal: number | null;
+  requestedVal: number | null;
+  previewPayload: string;
+  reason: string;
+}
+
+export interface AgentBridgeStatus {
+  running: boolean;
+  port: number;
+  txPolicy: AgentTxPolicy;
+  estopLocked: boolean;
+  pendingAction: PendingAgentAction | null;
+}
+
 export type GridLayoutArray = Layout;

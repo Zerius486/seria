@@ -177,6 +177,9 @@ export function TopBar() {
   const recordingElapsedMs = useAppStore((s) => s.recordingElapsedMs);
   const toggleRecording = useAppStore((s) => s.toggleRecording);
   const addMarker = useAppStore((s) => s.addMarker);
+  const agentBridgeConfig = useAppStore((s) => s.agentBridgeConfig);
+  const agentBridgeStatus = useAppStore((s) => s.agentBridgeStatus);
+  const openSettings = useAppStore((s) => s.openSettings);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
 
@@ -538,6 +541,44 @@ export function TopBar() {
             </div>
           )}
         </div>
+
+        {agentBridgeConfig.enabled && (
+          <button
+            type="button"
+            onClick={() => openSettings("agent")}
+            title="Agent / MCP 桥接状态与安全策略"
+            className="hidden md:inline-flex h-7 items-center gap-1 px-2 rounded-md border text-[10px] font-num font-medium cursor-pointer transition"
+            style={{
+              borderColor: agentBridgeStatus?.estopLocked
+                ? "var(--danger)"
+                : agentBridgeConfig.txPolicy === "whitelist_auto"
+                ? "var(--warning)"
+                : "var(--border-subtle)",
+              backgroundColor: agentBridgeStatus?.estopLocked
+                ? "var(--danger-soft)"
+                : agentBridgeConfig.txPolicy === "whitelist_auto"
+                ? "var(--warning-soft)"
+                : "var(--bg-canvas)",
+              color: agentBridgeStatus?.estopLocked
+                ? "var(--danger)"
+                : agentBridgeConfig.txPolicy === "whitelist_auto"
+                ? "var(--warning)"
+                : agentBridgeConfig.txPolicy === "confirm"
+                ? "var(--accent)"
+                : "var(--text-muted)",
+            }}
+          >
+            <span>
+              {agentBridgeStatus?.estopLocked
+                ? "MCP · LOCKED"
+                : agentBridgeConfig.txPolicy === "disabled"
+                ? "MCP · RO"
+                : agentBridgeConfig.txPolicy === "confirm"
+                ? "MCP · ASK"
+                : "MCP · TX"}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"

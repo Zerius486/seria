@@ -1,5 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
+  AgentBridgeConfig,
+  AgentBridgeStatus,
   ChecksumKind,
   ConnectConfig,
   PortInfo,
@@ -126,4 +128,50 @@ export async function getRecordingStatus(): Promise<RecordingStatus> {
 
 export async function exportMcapToCsv(mcapPath: string): Promise<string> {
   return invoke<string>("export_mcap_to_csv", { mcapPath });
+}
+
+export async function configureAgentBridge(
+  config: AgentBridgeConfig
+): Promise<AgentBridgeStatus> {
+  return invoke<AgentBridgeStatus>("configure_agent_bridge", { config });
+}
+
+export async function getAgentBridgeStatus(): Promise<AgentBridgeStatus> {
+  return invoke<AgentBridgeStatus>("get_agent_bridge_status");
+}
+
+export async function syncAgentWorkspace(payload: {
+  sliders: {
+    id: string;
+    name: string;
+    val: number;
+    min: number;
+    max: number;
+    step: number;
+    digits: number;
+    template: string;
+    mode: string;
+    lineEnding: string;
+    checksum: ChecksumKind;
+  }[];
+  commands: {
+    id: string;
+    name: string;
+    payload: string;
+    mode: string;
+    lineEnding: string;
+    checksum: ChecksumKind;
+  }[];
+  channelAliases: Record<number, string>;
+  channelUnits: Record<number, string>;
+  sessionsDir: string;
+}): Promise<void> {
+  await invoke("sync_agent_workspace", { payload });
+}
+
+export async function resolveAgentAction(
+  id: string,
+  approved: boolean
+): Promise<void> {
+  await invoke("resolve_agent_action", { id, approved });
 }

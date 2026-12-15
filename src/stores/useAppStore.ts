@@ -2,13 +2,16 @@ import { create } from "zustand";
 import type { Layout, LayoutItem } from "react-grid-layout";
 import {
   addRecordMarker,
+  configureAgentBridge,
   connectPort,
   disconnectPort,
   exportMcapToCsv,
+  getAgentBridgeStatus,
   getRecordingStatus,
   isTauriRuntime,
   listPorts,
   resetMetrics,
+  resolveAgentAction,
   saveExportFile,
   sendPayload,
   setControlSignals,
@@ -17,10 +20,13 @@ import {
   setMetricsChannels,
   startRecording,
   stopRecording,
+  syncAgentWorkspace,
   triggerEstop,
 } from "../lib/ipc";
 import { MAX_RAW_CHANNELS, telemetryBus } from "../lib/telemetryBus";
 import type {
+  AgentBridgeConfig,
+  AgentBridgeStatus,
   AttitudeBinding,
   ChecksumKind,
   ControlMetrics,
@@ -28,6 +34,7 @@ import type {
   DerivedChannelDef,
   LogEntry,
   MetricSnapshot,
+  PendingAgentAction,
   PortInfo,
   PresetId,
   QuickCommandDef,
@@ -37,6 +44,7 @@ import type {
   SerialFlowControl,
   SerialParity,
   SerialStopBits,
+  SettingsTab,
   SourceKind,
   StreamProtocol,
   StructSchema,
@@ -127,11 +135,20 @@ interface PersistedWorkspace {
   estopPayload: string;
   estopMode: "text" | "hex";
   sessionsDir: string;
+  agentBridgeConfig: AgentBridgeConfig;
   activePreset: PresetId;
   layout: LayoutItem[];
   customSliders: CustomSliderDef[];
   quickCommands: QuickCommandDef[];
 }
+
+const DEFAULT_AGENT_BRIDGE_CONFIG: AgentBridgeConfig = {
+  enabled: true,
+  port: 17420,
+  txPolicy: "disabled",
+  maxStepRatio: 0.25,
+  minCooldownMs: 300,
+};
 
 function loadWorkspace(): Partial<PersistedWorkspace> {
   try {
@@ -173,6 +190,7 @@ function saveWorkspace(state: AppState) {
       estopPayload: state.estopPayload,
       estopMode: state.estopMode,
       sessionsDir: state.sessionsDir,
+      agentBridgeConfig: state.agentBridgeConfig,
       activePreset: state.activePreset,
       layout: state.layout,
       customSliders: state.customSliders,
@@ -182,6 +200,36 @@ function saveWorkspace(state: AppState) {
   } catch {
     // ignore storage quota failures
   }
+}
+
+function syncAgentWorkspaceNow(state: AppState) {
+  if (!isTauriRuntime()) return;
+  void syncAgentWorkspace({
+    sliders: state.customSliders.map((s) => ({
+      id: s.id,
+      name: s.name,
+      val: s.val,
+      min: s.min,
+      max: s.max,
+      step: s.step,
+      digits: s.digits,
+      template: s.template,
+      mode: s.mode,
+      lineEnding: s.lineEnding,
+      checksum: s.checksum,
+    })),
+    commands: state.quickCommands.map((c) => ({
+      id: c.id,
+      name: c.name,
+      payload: c.payload,
+      mode: c.mode,
+      lineEnding: c.lineEnding,
+      checksum: c.checksum,
+    })),
+    channelAliases: state.channelAliases,
+    channelUnits: state.channelUnits,
+    sessionsDir: state.sessionsDir,
+  }).catch(() => {});
 }
 
 let logCounter = 1;
@@ -266,10 +314,24 @@ interface AppState {
   logs: LogEntry[];
 
   settingsOpen: boolean;
+  settingsTab: SettingsTab;
   paletteOpen: boolean;
 
+  agentBridgeConfig: AgentBridgeConfig;
+  agentBridgeStatus: AgentBridgeStatus | null;
+  pendingAgentAction: PendingAgentAction | null;
+
   setSettingsOpen: (open: boolean) => void;
+  openSettings: (tab?: SettingsTab) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
   setPaletteOpen: (open: boolean) => void;
+
+  initAgentBridge: () => Promise<void>;
+  updateAgentBridgeConfig: (partial: Partial<AgentBridgeConfig>) => Promise<void>;
+  setPendingAgentAction: (action: PendingAgentAction | null) => void;
+  resolvePendingAgentAction: (approved: boolean) => Promise<void>;
+  applyAgentSliderVal: (id: string, val: number) => void;
+  handleAgentPolicyLocked: () => void;
   setTheme: (theme: "dark" | "light") => void;
   toggleTheme: () => void;
   setSourceKind: (kind: SourceKind) => void;
@@ -445,15 +507,92 @@ export const useAppStore = create<AppState>((set, get) => ({
       id: logCounter++,
       ts: formatNow(),
       level: "INFO",
-      message: "seria v1.1.0 ready · Ctrl+K for command palette",
+      message: "seria v1.2.0 ready · Ctrl+K for command palette",
     },
   ],
 
   settingsOpen: false,
+  settingsTab: "protocol",
   paletteOpen: false,
 
+  agentBridgeConfig: {
+    ...DEFAULT_AGENT_BRIDGE_CONFIG,
+    ...(persisted.agentBridgeConfig ?? {}),
+  },
+  agentBridgeStatus: null,
+  pendingAgentAction: null,
+
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  openSettings: (tab) =>
+    set((s) => ({ settingsOpen: true, settingsTab: tab ?? s.settingsTab })),
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
+
+  initAgentBridge: async () => {
+    if (!isTauriRuntime()) return;
+    const state = get();
+    syncAgentWorkspaceNow(state);
+    try {
+      const status = await configureAgentBridge(state.agentBridgeConfig);
+      set({ agentBridgeStatus: status });
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+    }
+  },
+
+  updateAgentBridgeConfig: async (partial) => {
+    const next: AgentBridgeConfig = {
+      ...get().agentBridgeConfig,
+      ...partial,
+    };
+    set({ agentBridgeConfig: next });
+    saveWorkspace(get());
+    if (!isTauriRuntime()) return;
+    try {
+      const status = await configureAgentBridge(next);
+      set({ agentBridgeStatus: status });
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+      set({ errorMessage: String(err) });
+    }
+  },
+
+  setPendingAgentAction: (pendingAgentAction) => set({ pendingAgentAction }),
+
+  resolvePendingAgentAction: async (approved) => {
+    const pending = get().pendingAgentAction;
+    if (!pending) return;
+    set({ pendingAgentAction: null });
+    if (!isTauriRuntime()) return;
+    try {
+      await resolveAgentAction(pending.id, approved);
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+    }
+  },
+
+  applyAgentSliderVal: (id, val) => {
+    set({
+      customSliders: get().customSliders.map((s) =>
+        s.id === id ? { ...s, val } : s
+      ),
+    });
+    saveWorkspace(get());
+  },
+
+  handleAgentPolicyLocked: () => {
+    const nextCfg: AgentBridgeConfig = {
+      ...get().agentBridgeConfig,
+      txPolicy: "disabled",
+    };
+    set({ agentBridgeConfig: nextCfg, pendingAgentAction: null });
+    saveWorkspace(get());
+    if (isTauriRuntime()) {
+      void getAgentBridgeStatus()
+        .then((status) => set({ agentBridgeStatus: status }))
+        .catch(() => {});
+    }
+  },
 
   setTheme: (theme) => {
     document.documentElement.dataset.theme = theme;
@@ -700,6 +839,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   setTimebaseConfig: (partial) => {
     set(partial);
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   toggleDtr: async () => {
@@ -958,6 +1098,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
     });
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   setChannelUnit: (chIdx, unit) => {
@@ -968,6 +1109,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
     });
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   upsertDerivedChannel: (def) => {
@@ -988,6 +1130,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   addCustomSlider: (slider) => {
     set({ customSliders: [...get().customSliders, slider] });
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   updateCustomSlider: (id, partial) => {
@@ -997,6 +1140,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ),
     });
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   removeCustomSlider: (id) => {
@@ -1004,11 +1148,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       customSliders: get().customSliders.filter((s) => s.id !== id),
     });
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   addQuickCommand: (cmd) => {
     set({ quickCommands: [...get().quickCommands, cmd] });
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   removeQuickCommand: (id) => {
@@ -1016,6 +1162,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       quickCommands: get().quickCommands.filter((c) => c.id !== id),
     });
     saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
   },
 
   estop: async () => {
@@ -1098,7 +1245,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get();
     return JSON.stringify(
       {
-        version: "1.1.0",
+        version: "1.2.0",
         theme: s.theme,
         sourceKind: s.sourceKind,
         protocol: s.protocol,
@@ -1126,6 +1273,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         estopPayload: s.estopPayload,
         estopMode: s.estopMode,
         sessionsDir: s.sessionsDir,
+        agentBridgeConfig: s.agentBridgeConfig,
         activePreset: s.activePreset,
         layout: s.layout,
         customSliders: s.customSliders,
@@ -1141,6 +1289,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       const parsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
       const derived = parsed.derivedChannels ?? get().derivedChannels;
       telemetryBus.setDerivedDefs(derived);
+      const nextBridgeCfg = parsed.agentBridgeConfig
+        ? { ...DEFAULT_AGENT_BRIDGE_CONFIG, ...parsed.agentBridgeConfig }
+        : get().agentBridgeConfig;
       set({
         theme: parsed.theme ?? get().theme,
         sourceKind: parsed.sourceKind ?? get().sourceKind,
@@ -1170,12 +1321,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         estopPayload: parsed.estopPayload ?? get().estopPayload,
         estopMode: parsed.estopMode ?? get().estopMode,
         sessionsDir: parsed.sessionsDir ?? get().sessionsDir,
+        agentBridgeConfig: nextBridgeCfg,
         activePreset: parsed.activePreset ?? get().activePreset,
         layout: Array.isArray(parsed.layout) ? parsed.layout : get().layout,
         customSliders: parsed.customSliders ?? get().customSliders,
         quickCommands: parsed.quickCommands ?? get().quickCommands,
       });
       saveWorkspace(get());
+      void get().initAgentBridge();
       get().pushLog("OK", "Workspace profile imported");
       return true;
     } catch {

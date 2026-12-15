@@ -641,7 +641,7 @@ fn run_recorder_worker(
     })
 }
 
-fn build_telemetry_schema(channels: &[ChannelMetaInfo]) -> String {
+pub(crate) fn build_telemetry_schema(channels: &[ChannelMetaInfo]) -> String {
     let mut props = Map::new();
     props.insert("t_ms".into(), serde_json::json!({ "type": "number" }));
     props.insert("seq".into(), serde_json::json!({ "type": "integer" }));
@@ -664,7 +664,7 @@ fn build_telemetry_schema(channels: &[ChannelMetaInfo]) -> String {
     .to_string()
 }
 
-fn build_unique_alias_keys(channels: &[ChannelMetaInfo]) -> Vec<Option<String>> {
+pub(crate) fn build_unique_alias_keys(channels: &[ChannelMetaInfo]) -> Vec<Option<String>> {
     let mut used: HashSet<String> = ["t_ms", "seq", "ch"]
         .into_iter()
         .map(str::to_string)
@@ -687,7 +687,7 @@ fn build_unique_alias_keys(channels: &[ChannelMetaInfo]) -> Vec<Option<String>> 
     result
 }
 
-fn encode_frame_json(
+pub(crate) fn encode_frame_json(
     t_ms: f64,
     seq: u32,
     values: &[f32],
@@ -810,7 +810,7 @@ pub fn export_mcap_to_csv(mcap_path: &str, out_path: Option<&Path>) -> Result<St
     Ok(target_path.to_string_lossy().into_owned())
 }
 
-fn escape_csv(s: &str) -> String {
+pub(crate) fn escape_csv(s: &str) -> String {
     if s.contains(',') || s.contains('"') || s.contains('\n') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -826,7 +826,7 @@ fn default_downloads_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn resolve_sessions_base_dir(custom: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_sessions_base_dir(custom: Option<&str>) -> PathBuf {
     if let Some(raw) = custom.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(rest) = raw.strip_prefix("~/") {
             if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
@@ -886,7 +886,7 @@ fn sanitize_identifier(input: &str) -> String {
 }
 
 /// Pure-std UTC date/time formatter using Howard Hinnant's civil-from-days algorithm.
-fn utc_now_parts() -> (String, String, String) {
+pub(crate) fn utc_now_parts() -> (String, String, String) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

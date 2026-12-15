@@ -1,13 +1,21 @@
 pub mod mock;
 pub mod ports;
 
+use crate::agent::server::{AgentBridgeServer, AgentHost};
+use crate::agent::state::{
+    AgentBridgeConfig, AgentBridgeStatus, AgentSharedState, ConnectionSnapshot,
+    WorkspaceSyncPayload,
+};
 use crate::analytics::fft::{FftAnalyzer, FftFrame};
 use crate::analytics::{ControlAnalytics, ControlMetrics};
 use crate::error::AppError;
 use crate::protocol::checksum::{append_checksum, parse_hex_bytes, ChecksumKind};
 use crate::protocol::custom_struct::StructSchema;
 use crate::protocol::{FrameDecoder, StreamProtocol};
-use crate::recorder::{RecorderManager, RecorderTap};
+use crate::recorder::{
+    RecordMarker, RecordStartConfig, RecorderManager, RecorderTap, RecordingStatus,
+    RecordingSummary,
+};
 use mock::{MockMode, MockPlant};
 use ports::PortInfo;
 use serde::{Deserialize, Serialize};
@@ -21,6 +29,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
+use tauri::AppHandle;
 
 const MAX_STREAM_CHANNELS: usize = 16;
 const FLUSH_INTERVAL: Duration = Duration::from_micros(8_000);
@@ -225,6 +234,9 @@ pub struct SessionManager {
     fft_dirty: Arc<AtomicBool>,
     hex_capture: Arc<AtomicBool>,
     pub recorder: RecorderManager,
+    pub agent_state: Arc<AgentSharedState>,
+    agent_server: Mutex<AgentBridgeServer>,
+    app_handle: Mutex<Option<AppHandle>>,
 }
 
 impl Default for SessionManager {
@@ -237,7 +249,47 @@ impl Default for SessionManager {
             fft_dirty: Arc::new(AtomicBool::new(false)),
             hex_capture: Arc::new(AtomicBool::new(false)),
             recorder: RecorderManager::default(),
+            agent_state: Arc::new(AgentSharedState::default()),
+            agent_server: Mutex::new(AgentBridgeServer::default()),
+            app_handle: Mutex::new(None),
         }
+    }
+}
+
+impl AgentHost for SessionManager {
+    fn agent_state(&self) -> &Arc<AgentSharedState> {
+        &self.agent_state
+    }
+
+    fn recording_status(&self) -> Result<RecordingStatus, AppError> {
+        self.recorder.status()
+    }
+
+    fn start_recording(&self, config: RecordStartConfig) -> Result<RecordingStatus, AppError> {
+        self.recorder.start(config)
+    }
+
+    fn stop_recording(&self) -> Result<RecordingSummary, AppError> {
+        self.recorder.stop()
+    }
+
+    fn add_record_marker(&self, label: String, note: String) -> Result<(), AppError> {
+        let _: RecordMarker = self.recorder.add_marker(label, note)?;
+        Ok(())
+    }
+
+    fn send_payload(
+        &self,
+        payload: String,
+        mode: String,
+        line_ending: String,
+        checksum: ChecksumKind,
+    ) -> Result<(), AppError> {
+        SessionManager::send_payload(self, payload, mode, line_ending, checksum)
+    }
+
+    fn app_handle(&self) -> Option<AppHandle> {
+        self.app_handle.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -303,8 +355,58 @@ impl SessionManager {
         Ok(())
     }
 
+    pub fn set_app_handle(&self, handle: AppHandle) {
+        if let Ok(mut g) = self.app_handle.lock() {
+            *g = Some(handle);
+        }
+    }
+
+    pub fn configure_agent_bridge(
+        self: &Arc<Self>,
+        cfg: AgentBridgeConfig,
+    ) -> Result<AgentBridgeStatus, AppError> {
+        let prev = self.agent_state.config();
+        self.agent_state.set_config(cfg.clone());
+        let mut srv = self
+            .agent_server
+            .lock()
+            .map_err(|_| AppError::Message("Agent server lock poisoned".into()))?;
+        let need_rebind =
+            srv.is_running() != cfg.enabled || (cfg.enabled && srv.bound_port() != cfg.port) || prev.port != cfg.port;
+        if !cfg.enabled {
+            srv.stop();
+        } else if need_rebind || !srv.is_running() {
+            srv.start(&cfg, self.clone(), None)?;
+        }
+        Ok(self.agent_state.status(srv.is_running()))
+    }
+
+    pub fn get_agent_bridge_status(&self) -> Result<AgentBridgeStatus, AppError> {
+        let srv = self
+            .agent_server
+            .lock()
+            .map_err(|_| AppError::Message("Agent server lock poisoned".into()))?;
+        Ok(self.agent_state.status(srv.is_running()))
+    }
+
+    pub fn sync_agent_workspace(&self, payload: WorkspaceSyncPayload) -> Result<(), AppError> {
+        self.agent_state.sync_workspace(payload);
+        Ok(())
+    }
+
+    pub fn resolve_agent_action(&self, id: &str, approved: bool) -> Result<(), AppError> {
+        self.agent_state.resolve_pending_action(id, approved)
+    }
+
+    pub fn shutdown_agent_bridge(&self) {
+        if let Ok(mut srv) = self.agent_server.lock() {
+            srv.stop();
+        }
+    }
+
     pub fn disconnect(&self) -> Result<(), AppError> {
         let _ = self.recorder.stop_if_active();
+        self.agent_state.on_disconnect();
         let mut guard = self
             .active
             .lock()
@@ -325,6 +427,20 @@ impl SessionManager {
     ) -> Result<(), AppError> {
         self.disconnect()?;
 
+        self.agent_state.on_connect(ConnectionSnapshot {
+            connected: true,
+            source_kind: config.source_kind.clone(),
+            endpoint: config.endpoint.clone(),
+            protocol: format!("{:?}", config.protocol).to_ascii_lowercase(),
+            baud_rate: config.baud_rate,
+            data_bits: config.data_bits,
+            parity: config.parity.clone(),
+            stop_bits: config.stop_bits,
+            flow_control: config.flow_control.clone(),
+            sample_rate_hz: config.sample_rate_hz,
+            timebase_mode: config.timebase_mode.clone(),
+        });
+
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
         let ch_cfg = self.analytics_channels.clone();
@@ -333,6 +449,7 @@ impl SessionManager {
         let fft_dirty = self.fft_dirty.clone();
         let hex_cap = self.hex_capture.clone();
         let rec_tap = self.recorder.tap();
+        let agent_st = self.agent_state.clone();
 
         let (tx_sink, handle) = match config.source_kind.as_str() {
             "mock" => {
@@ -354,6 +471,7 @@ impl SessionManager {
                             fft_dirty,
                             hex_cap,
                             rec_tap,
+                            agent_st,
                             on_event,
                         );
                     })
@@ -362,6 +480,7 @@ impl SessionManager {
             }
             "udp" => {
                 let sock = UdpSocket::bind(&config.endpoint).map_err(|e| {
+                    self.agent_state.on_disconnect();
                     AppError::Message(format!("UDP 绑定失败 ({}): {e}", config.endpoint))
                 })?;
                 sock.set_read_timeout(Some(Duration::from_millis(4)))
@@ -385,6 +504,7 @@ impl SessionManager {
                             fft_dirty,
                             hex_cap,
                             rec_tap,
+                            agent_st,
                             on_event,
                         );
                     })
@@ -399,6 +519,7 @@ impl SessionManager {
             }
             "tcp_server" => {
                 let listener = TcpListener::bind(&config.endpoint).map_err(|e| {
+                    self.agent_state.on_disconnect();
                     AppError::Message(format!("TCP 监听失败 ({}): {e}", config.endpoint))
                 })?;
                 listener.set_nonblocking(true).map_err(AppError::Io)?;
@@ -419,6 +540,7 @@ impl SessionManager {
                             fft_dirty,
                             hex_cap,
                             rec_tap,
+                            agent_st,
                             on_event,
                         );
                     })
@@ -427,6 +549,7 @@ impl SessionManager {
             }
             "tcp_client" => {
                 let stream = TcpStream::connect(&config.endpoint).map_err(|e| {
+                    self.agent_state.on_disconnect();
                     AppError::Message(format!("TCP 连接失败 ({}): {e}", config.endpoint))
                 })?;
                 stream
@@ -448,6 +571,7 @@ impl SessionManager {
                             fft_dirty,
                             hex_cap,
                             rec_tap,
+                            agent_st,
                             on_event,
                         );
                     })
@@ -456,11 +580,14 @@ impl SessionManager {
             }
             _ => {
                 let usb_fingerprint = find_usb_fingerprint(&config.endpoint);
-                let port = open_configured_serial(&config.endpoint, &config)
-                    .map_err(|e| AppError::from_serial_error(&config.endpoint, e))?;
-                let rx_port = port
-                    .try_clone()
-                    .map_err(|e| AppError::from_serial_error(&config.endpoint, e))?;
+                let port = open_configured_serial(&config.endpoint, &config).map_err(|e| {
+                    self.agent_state.on_disconnect();
+                    AppError::from_serial_error(&config.endpoint, e)
+                })?;
+                let rx_port = port.try_clone().map_err(|e| {
+                    self.agent_state.on_disconnect();
+                    AppError::from_serial_error(&config.endpoint, e)
+                })?;
                 let tx_slot = Arc::new(Mutex::new(Some(port)));
                 let tx_slot_rx = tx_slot.clone();
 
@@ -479,6 +606,7 @@ impl SessionManager {
                             fft_dirty,
                             hex_cap,
                             rec_tap,
+                            agent_st,
                             on_event,
                         );
                     })
@@ -523,6 +651,8 @@ impl SessionManager {
         payload: Option<String>,
         mode: Option<String>,
     ) -> Result<(), AppError> {
+        let app = self.app_handle();
+        self.agent_state.lock_by_estop(app.as_ref());
         let p = payload.unwrap_or_else(|| "ESTOP".to_string());
         let m = mode.unwrap_or_else(|| "text".to_string());
         let le = if m == "text" { "lf" } else { "none" };
@@ -663,6 +793,7 @@ struct StreamPipeline {
     analytics: ControlAnalytics,
     fft: FftAnalyzer,
     recorder_tap: RecorderTap,
+    agent_state: Arc<AgentSharedState>,
     timebase_mode: String,
     sample_rate_hz: f32,
     timestamp_channel: usize,
@@ -688,7 +819,12 @@ struct StreamPipeline {
 }
 
 impl StreamPipeline {
-    fn new(config: &ConnectConfig, initial_channels: usize, recorder_tap: RecorderTap) -> Self {
+    fn new(
+        config: &ConnectConfig,
+        initial_channels: usize,
+        recorder_tap: RecorderTap,
+        agent_state: Arc<AgentSharedState>,
+    ) -> Self {
         Self {
             decoder: FrameDecoder::new(
                 config.protocol,
@@ -698,6 +834,7 @@ impl StreamPipeline {
             analytics: ControlAnalytics::new(2000, 5.0),
             fft: FftAnalyzer::new(),
             recorder_tap,
+            agent_state,
             timebase_mode: config.timebase_mode.clone(),
             sample_rate_hz: config.sample_rate_hz.max(1.0),
             timestamp_channel: config.timestamp_channel.min(MAX_STREAM_CHANNELS - 1),
@@ -757,6 +894,7 @@ impl StreamPipeline {
         on_event: &Channel<TelemetryEvent>,
     ) {
         self.bytes_in_window += bytes.len();
+        self.agent_state.push_raw_rx(bytes);
         if hex_capture && self.hex_buf.len() < 2048 {
             let take = bytes.len().min(2048 - self.hex_buf.len());
             self.hex_buf.extend_from_slice(&bytes[..take]);
@@ -765,6 +903,7 @@ impl StreamPipeline {
         let (frames, logs) = self.decoder.push_bytes(bytes);
 
         for line in logs {
+            self.agent_state.push_log("INFO", &line);
             let _ = on_event.send(TelemetryEvent::Log {
                 level: "INFO".into(),
                 message: line,
@@ -892,6 +1031,16 @@ impl StreamPipeline {
                 self.recorder_tap.set_decoder_dropped(dropped);
             }
 
+            self.agent_state.push_batch(
+                &send_t,
+                &send_ch,
+                self.detected_channels,
+                self.cached_metrics.clone(),
+                self.frame_rate_hz,
+                dropped,
+                self.rx_bytes_per_sec,
+            );
+
             let _ = on_event.send(TelemetryEvent::Batch {
                 timestamps_ms: send_t,
                 channel_count: self.detected_channels,
@@ -917,10 +1066,11 @@ fn run_mock_loop(
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    agent_state: Arc<AgentSharedState>,
     on_event: Channel<TelemetryEvent>,
 ) {
     let mut plant = MockPlant::new(mode);
-    let mut pipeline = StreamPipeline::new(&config, 6, rec_tap);
+    let mut pipeline = StreamPipeline::new(&config, 6, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -974,9 +1124,10 @@ fn run_udp_loop(
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    agent_state: Arc<AgentSharedState>,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1016,6 +1167,7 @@ fn run_udp_loop(
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => {
+                pipeline.agent_state.on_disconnect();
                 let _ = on_event.send(TelemetryEvent::Disconnected {
                     reason: format!("UDP 接收异常: {e}"),
                 });
@@ -1039,9 +1191,10 @@ fn run_tcp_server_loop(
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    agent_state: Arc<AgentSharedState>,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1106,6 +1259,7 @@ fn run_tcp_server_loop(
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
+                pipeline.agent_state.on_disconnect();
                 let _ = on_event.send(TelemetryEvent::Disconnected {
                     reason: format!("TCP Server 异常: {e}"),
                 });
@@ -1126,9 +1280,10 @@ fn run_tcp_client_loop(
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    agent_state: Arc<AgentSharedState>,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1145,6 +1300,7 @@ fn run_tcp_client_loop(
         let hc = hex_cap.load(Ordering::Relaxed);
         match stream.read(&mut buf) {
             Ok(0) => {
+                pipeline.agent_state.on_disconnect();
                 let _ = on_event.send(TelemetryEvent::Disconnected {
                     reason: format!("对端关闭了 TCP 连接 ({})", config.endpoint),
                 });
@@ -1158,6 +1314,7 @@ fn run_tcp_client_loop(
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => {
+                pipeline.agent_state.on_disconnect();
                 let _ = on_event.send(TelemetryEvent::Disconnected {
                     reason: format!("TCP 读取中断: {e}"),
                 });
@@ -1181,9 +1338,10 @@ fn run_serial_loop(
     fft_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    agent_state: Arc<AgentSharedState>,
     on_event: Channel<TelemetryEvent>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1208,6 +1366,7 @@ fn run_serial_loop(
             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => {
                 if !config.auto_reconnect {
+                    pipeline.agent_state.on_disconnect();
                     let _ = on_event.send(TelemetryEvent::Disconnected {
                         reason: format!("串口读取中断: {e}"),
                     });
@@ -1351,7 +1510,12 @@ mod tests {
             regex_pattern: None,
             struct_schema: None,
         };
-        let mut p = StreamPipeline::new(&cfg, 1, RecorderTap::default());
+        let mut p = StreamPipeline::new(
+            &cfg,
+            1,
+            RecorderTap::default(),
+            Arc::new(AgentSharedState::default()),
+        );
         let t1 = p.resolve_channel_time_ms(65530.0, 1.0);
         let t2 = p.resolve_channel_time_ms(65535.0, 1.0);
         let t3 = p.resolve_channel_time_ms(5.0, 1.0);

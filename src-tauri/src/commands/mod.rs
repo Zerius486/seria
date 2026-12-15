@@ -1,14 +1,19 @@
+use crate::agent::state::{AgentBridgeConfig, AgentBridgeStatus, WorkspaceSyncPayload};
 use crate::error::AppError;
 use crate::protocol::checksum::ChecksumKind;
-use crate::recorder::{export_mcap_to_csv as do_export_mcap_to_csv, RecordMarker, RecordStartConfig, RecordingStatus, RecordingSummary};
+use crate::recorder::{
+    export_mcap_to_csv as do_export_mcap_to_csv, RecordMarker, RecordStartConfig, RecordingStatus,
+    RecordingSummary,
+};
 use crate::serial::ports::PortInfo;
 use crate::serial::{ConnectConfig, SessionManager, TelemetryEvent};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::State;
 
 #[tauri::command]
-pub fn list_ports(state: State<'_, SessionManager>) -> Result<Vec<PortInfo>, AppError> {
+pub fn list_ports(state: State<'_, Arc<SessionManager>>) -> Result<Vec<PortInfo>, AppError> {
     state.list_ports()
 }
 
@@ -16,13 +21,13 @@ pub fn list_ports(state: State<'_, SessionManager>) -> Result<Vec<PortInfo>, App
 pub fn connect_port(
     config: ConnectConfig,
     on_event: Channel<TelemetryEvent>,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.connect(config, on_event)
 }
 
 #[tauri::command]
-pub fn disconnect_port(state: State<'_, SessionManager>) -> Result<(), AppError> {
+pub fn disconnect_port(state: State<'_, Arc<SessionManager>>) -> Result<(), AppError> {
     state.disconnect()
 }
 
@@ -30,7 +35,7 @@ pub fn disconnect_port(state: State<'_, SessionManager>) -> Result<(), AppError>
 pub fn set_metrics_channels(
     ref_channel: usize,
     actual_channel: usize,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.set_metrics_channels(ref_channel, actual_channel)
 }
@@ -40,13 +45,13 @@ pub fn set_fft_config(
     enabled: bool,
     channel: usize,
     window_size: usize,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.set_fft_config(enabled, channel, window_size)
 }
 
 #[tauri::command]
-pub fn set_hex_capture(enabled: bool, state: State<'_, SessionManager>) -> Result<(), AppError> {
+pub fn set_hex_capture(enabled: bool, state: State<'_, Arc<SessionManager>>) -> Result<(), AppError> {
     state.set_hex_capture(enabled)
 }
 
@@ -54,7 +59,7 @@ pub fn set_hex_capture(enabled: bool, state: State<'_, SessionManager>) -> Resul
 pub fn set_control_signals(
     dtr: Option<bool>,
     rts: Option<bool>,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.set_control_signals(dtr, rts)
 }
@@ -65,7 +70,7 @@ pub fn send_payload(
     mode: String,
     line_ending: String,
     checksum: ChecksumKind,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.send_payload(payload, mode, line_ending, checksum)
 }
@@ -74,13 +79,16 @@ pub fn send_payload(
 pub fn trigger_estop(
     payload: Option<String>,
     mode: Option<String>,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.trigger_estop(payload, mode)
 }
 
 #[tauri::command]
-pub fn send_command(payload: String, state: State<'_, SessionManager>) -> Result<(), AppError> {
+pub fn send_command(
+    payload: String,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
     state.send_command(payload)
 }
 
@@ -105,20 +113,20 @@ pub fn save_export_file(filename: String, content: String) -> Result<String, App
 }
 
 #[tauri::command]
-pub fn reset_metrics(state: State<'_, SessionManager>) -> Result<(), AppError> {
+pub fn reset_metrics(state: State<'_, Arc<SessionManager>>) -> Result<(), AppError> {
     state.reset_metrics()
 }
 
 #[tauri::command]
 pub fn start_recording(
     config: RecordStartConfig,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<RecordingStatus, AppError> {
     state.recorder.start(config)
 }
 
 #[tauri::command]
-pub fn stop_recording(state: State<'_, SessionManager>) -> Result<RecordingSummary, AppError> {
+pub fn stop_recording(state: State<'_, Arc<SessionManager>>) -> Result<RecordingSummary, AppError> {
     state.recorder.stop()
 }
 
@@ -126,17 +134,51 @@ pub fn stop_recording(state: State<'_, SessionManager>) -> Result<RecordingSumma
 pub fn add_record_marker(
     label: String,
     note: String,
-    state: State<'_, SessionManager>,
+    state: State<'_, Arc<SessionManager>>,
 ) -> Result<RecordMarker, AppError> {
     state.recorder.add_marker(label, note)
 }
 
 #[tauri::command]
-pub fn get_recording_status(state: State<'_, SessionManager>) -> Result<RecordingStatus, AppError> {
+pub fn get_recording_status(
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<RecordingStatus, AppError> {
     state.recorder.status()
 }
 
 #[tauri::command]
 pub fn export_mcap_to_csv(mcap_path: String) -> Result<String, AppError> {
     do_export_mcap_to_csv(&mcap_path, None)
+}
+
+#[tauri::command]
+pub fn configure_agent_bridge(
+    config: AgentBridgeConfig,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<AgentBridgeStatus, AppError> {
+    state.inner().configure_agent_bridge(config)
+}
+
+#[tauri::command]
+pub fn get_agent_bridge_status(
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<AgentBridgeStatus, AppError> {
+    state.get_agent_bridge_status()
+}
+
+#[tauri::command]
+pub fn sync_agent_workspace(
+    payload: WorkspaceSyncPayload,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    state.sync_agent_workspace(payload)
+}
+
+#[tauri::command]
+pub fn resolve_agent_action(
+    id: String,
+    approved: bool,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    state.resolve_agent_action(&id, approved)
 }

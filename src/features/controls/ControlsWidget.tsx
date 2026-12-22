@@ -244,7 +244,16 @@ export function ControlsWidget() {
   const pushLog = useAppStore((s) => s.pushLog);
   const estopSeq = useAppStore((s) => s.estopSeq);
 
-  const [tab, setTab] = useState<DeckTab>("commands");
+  const [tab, setTab] = useState<DeckTab>(() => {
+    if (
+      !isTauriRuntime() &&
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("showcase") === "controls"
+    ) {
+      return "sliders";
+    }
+    return "commands";
+  });
   const prevEstopSeqRef = useRef(estopSeq);
 
   const [cmdFormOpen, setCmdFormOpen] = useState(false);

@@ -8,6 +8,7 @@ import { SettingsModal } from "./components/SettingsModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { ToastHost } from "./components/ToastHost";
 import { isTauriRuntime } from "./lib/ipc";
+import { applyShowcaseScene, getShowcaseScene } from "./lib/demoShowcase";
 import { useAppStore } from "./stores/useAppStore";
 import type { PendingAgentAction } from "./types/telemetry";
 
@@ -43,6 +44,12 @@ export function App() {
     void refreshPorts();
     void initAgentBridge();
     void syncBackendSessionState();
+    if (!isTauriRuntime()) {
+      const scene = getShowcaseScene();
+      if (scene) {
+        return applyShowcaseScene(scene);
+      }
+    }
   }, [refreshPorts, initAgentBridge, syncBackendSessionState]);
 
   useEffect(() => {

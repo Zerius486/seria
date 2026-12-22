@@ -73,7 +73,7 @@ export function FftWidget() {
           stroke: textColor,
           grid: { stroke: gridColor, width: 1 },
           ticks: { stroke: gridColor, width: 1 },
-          size: 46,
+          size: 58,
           font: axisFont,
           values: (_u, splits) => splits.map((v) => `${Math.round(v)} dB`),
         },

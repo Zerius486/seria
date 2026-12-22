@@ -266,7 +266,7 @@ export function TopBar() {
             options={SOURCE_OPTIONS}
             onChange={(v) => setSourceKind(v as SourceKind)}
             disabled={connected}
-            className="w-[106px]"
+            className="w-[96px]"
             menuWidthClass="w-72"
           />
 
@@ -329,7 +329,7 @@ export function TopBar() {
                 options={portOptions}
                 onChange={setSelectedPort}
                 disabled={connected}
-                className="w-[172px]"
+                className="w-[138px] 2xl:w-[172px]"
                 menuWidthClass="w-80"
               />
               {sourceKind === "serial" && (
@@ -387,7 +387,7 @@ export function TopBar() {
             options={PROTOCOL_OPTIONS}
             onChange={(v) => setProtocol(v as StreamProtocol)}
             disabled={connected || sourceKind === "mock"}
-            className="w-[96px]"
+            className="w-[98px]"
             menuWidthClass="w-64"
           />
 
@@ -395,7 +395,7 @@ export function TopBar() {
             type="button"
             disabled={connecting}
             onClick={() => void (connected ? disconnect() : connect())}
-            className="h-7 inline-flex items-center gap-1.5 px-3 rounded-md text-xs font-medium cursor-pointer transition shrink-0"
+            className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md text-xs font-medium cursor-pointer transition shrink-0"
             style={{
               backgroundColor: connected ? "var(--bg-elevated)" : "var(--primary)",
               color: connected ? "var(--text-primary)" : "var(--primary-fg)",
@@ -431,7 +431,7 @@ export function TopBar() {
               key={p.id}
               type="button"
               onClick={() => applyPreset(p.id)}
-              className="px-2 py-1 rounded-[5px] font-medium cursor-pointer transition"
+              className="px-1.5 2xl:px-2 py-1 rounded-[5px] font-medium cursor-pointer transition"
               style={{
                 backgroundColor: active ? "var(--bg-elevated)" : "transparent",
                 color: active ? "var(--text-primary)" : "var(--text-muted)",

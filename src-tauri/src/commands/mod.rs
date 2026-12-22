@@ -1,5 +1,6 @@
 use crate::TauriChannelSink;
 use seria_core::agent::state::{AgentBridgeConfig, AgentBridgeStatus, WorkspaceSyncPayload};
+use seria_core::analytics::derived::DerivedChannelDef;
 use seria_core::error::AppError;
 use seria_core::protocol::checksum::ChecksumKind;
 use seria_core::recorder::{
@@ -66,6 +67,14 @@ pub fn set_fft_config(
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.set_fft_config(enabled, channel, window_size)
+}
+
+#[tauri::command]
+pub fn set_derived_channels(
+    defs: Vec<DerivedChannelDef>,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    state.set_derived_channels(defs)
 }
 
 #[tauri::command]

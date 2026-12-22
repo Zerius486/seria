@@ -99,6 +99,7 @@ export function SettingsModal() {
   const autoReconnect = useAppStore((s) => s.autoReconnect);
   const regexPattern = useAppStore((s) => s.regexPattern);
   const structSchema = useAppStore((s) => s.structSchema);
+  const echoParsedLines = useAppStore((s) => s.echoParsedLines);
   const estopPayload = useAppStore((s) => s.estopPayload);
   const estopMode = useAppStore((s) => s.estopMode);
   const sessionsDir = useAppStore((s) => s.sessionsDir);
@@ -132,6 +133,15 @@ export function SettingsModal() {
   const [mcpCopied, setMcpCopied] = useState(false);
 
   if (!open) return null;
+
+  let regexError: string | null = null;
+  if (regexPattern.trim()) {
+    try {
+      new RegExp(regexPattern.trim());
+    } catch (err) {
+      regexError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   const copyMcpSnippet = async () => {
     try {
@@ -264,15 +274,39 @@ export function SettingsModal() {
                   Regex KV 正则提取模板
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)]">
-                  留空则自动提取行内所有数字；若需按键值对匹配，可填如{" "}
+                  留空则按严格键值模式提取（如 <code className="font-terminal">v0: 1.5, v1: -2.0</code> → <code className="font-terminal">[1.5, -2.0]</code>，不会把键名里的数字当通道）；自定义正则可填如{" "}
                   <code className="font-terminal">[a-zA-Z_]+=(-?\d+(?:\.\d+)?)</code>
                 </div>
                 <input
                   type="text"
                   value={regexPattern}
                   onChange={(e) => setTimebaseConfig({ regexPattern: e.target.value })}
-                  placeholder="可选自定义正则表达式 (重连生效)"
-                  className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-xs outline-none focus:border-[var(--border-strong)]"
+                  placeholder="可选自定义正则表达式 (语法错误将阻止连接)"
+                  className="w-full px-2.5 py-1.5 rounded border bg-[var(--bg-card)] font-terminal text-xs outline-none focus:border-[var(--border-strong)]"
+                  style={{
+                    borderColor: regexError ? "var(--danger)" : "var(--border-subtle)",
+                  }}
+                />
+                {regexError && (
+                  <div className="text-[11px] text-[var(--danger)] font-terminal">
+                    正则语法错误：{regexError}（连接前必须修正，不再静默回退）
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between gap-3">
+                <div>
+                  <div className="font-medium text-[var(--text-primary)]">
+                    终端同步显示已解析文本行 (FireWater / Regex KV)
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    开启后，成功提取出波形数值的原始文本行仍会同步输出到终端便于排查日志
+                  </div>
+                </div>
+                <Switch
+                  checked={echoParsedLines}
+                  onChange={(v) => setTimebaseConfig({ echoParsedLines: v })}
+                  ariaLabel="终端同步显示已解析文本行"
                 />
               </div>
 
@@ -394,25 +428,26 @@ export function SettingsModal() {
                   menuWidthClass="w-80"
                 />
 
-                {timebaseMode === "fixed_rate" && (
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--text-secondary)]">
-                      标称采样率 (Hz)
-                    </span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={20000}
-                      value={sampleRateHz}
-                      onChange={(e) =>
-                        setTimebaseConfig({
-                          sampleRateHz: Math.max(1, Number(e.target.value) || 1000),
-                        })
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[var(--text-secondary)]">
+                    {timebaseMode === "fixed_rate"
+                      ? "标称采样率 (Hz)"
+                      : "初始参考采样率 (Hz，运行后自动实测)"}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20000}
+                    value={sampleRateHz}
+                    onChange={(e) => {
+                      const n = Number(e.target.value);
+                      if (Number.isFinite(n) && n >= 1) {
+                        setTimebaseConfig({ sampleRateHz: n });
                       }
-                      className="w-28 px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
-                    />
-                  </div>
-                )}
+                    }}
+                    className="w-28 px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                  />
+                </div>
 
                 {timebaseMode === "channel" && (
                   <div className="flex items-center justify-between gap-2">
@@ -424,11 +459,15 @@ export function SettingsModal() {
                       min={0}
                       max={15}
                       value={timestampChannel}
-                      onChange={(e) =>
-                        setTimebaseConfig({
-                          timestampChannel: Math.max(0, Number(e.target.value) || 0),
-                        })
-                      }
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const n = raw === "" ? 0 : Number(raw);
+                        if (Number.isFinite(n)) {
+                          setTimebaseConfig({
+                            timestampChannel: Math.max(0, Math.min(15, Math.floor(n))),
+                          });
+                        }
+                      }}
                       className="w-28 px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
                     />
                   </div>

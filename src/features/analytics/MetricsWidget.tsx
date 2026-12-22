@@ -1,6 +1,6 @@
 import { Camera, RotateCcw, Trash2 } from "lucide-react";
 import { CustomSelect, type SelectOption } from "../../components/ui/CustomSelect";
-import { getChannelLabel } from "../../lib/telemetryBus";
+import { getChannelLabel, MAX_RAW_CHANNELS } from "../../lib/telemetryBus";
 import { useAppStore } from "../../stores/useAppStore";
 
 export function MetricsWidget() {
@@ -11,17 +11,24 @@ export function MetricsWidget() {
   const resetMetricsStats = useAppStore((s) => s.resetMetricsStats);
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
+  const derivedChannels = useAppStore((s) => s.derivedChannels);
   const refCh = useAppStore((s) => s.metricsRefChannel);
   const actCh = useAppStore((s) => s.metricsActualChannel);
   const setMetricsBinding = useAppStore((s) => s.setMetricsBinding);
 
-  const channelOptions: SelectOption[] = Array.from(
-    { length: channelCount },
-    (_, i) => ({
+  const channelOptions: SelectOption[] = [
+    ...Array.from({ length: channelCount }, (_, i) => ({
       value: String(i),
-      label: getChannelLabel(i, channelAliases),
-    })
-  );
+      label: getChannelLabel(i, channelAliases, derivedChannels),
+    })),
+    ...derivedChannels
+      .filter((d) => d.enabled)
+      .map((d) => ({
+        value: String(MAX_RAW_CHANNELS + d.id),
+        label: getChannelLabel(MAX_RAW_CHANNELS + d.id, channelAliases, derivedChannels),
+        badge: "V",
+      })),
+  ];
 
   const osColor =
     metrics.overshootPct === null

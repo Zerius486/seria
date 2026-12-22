@@ -2,11 +2,14 @@ pub mod checksum;
 pub mod custom_struct;
 pub mod firewater;
 pub mod justfloat;
+pub mod raw_data;
 pub mod regex_kv;
 
+use crate::error::AppError;
 use custom_struct::{CustomStructParser, StructSchema};
 use firewater::FireWaterParser;
 use justfloat::JustFloatParser;
+use raw_data::RawDataParser;
 use regex_kv::RegexKvParser;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +21,7 @@ pub enum StreamProtocol {
     FireWater,
     RegexKv,
     CustomStruct,
+    RawData,
 }
 
 #[derive(Debug)]
@@ -26,21 +30,30 @@ pub enum FrameDecoder {
     FireWater(FireWaterParser),
     RegexKv(RegexKvParser),
     CustomStruct(CustomStructParser),
+    RawData(RawDataParser),
 }
 
 impl FrameDecoder {
-    pub fn new(
+    pub fn try_new(
         protocol: StreamProtocol,
         regex_pattern: Option<&str>,
         struct_schema: Option<StructSchema>,
-    ) -> Self {
+        echo_parsed_lines: bool,
+    ) -> Result<Self, AppError> {
         match protocol {
-            StreamProtocol::JustFloat => Self::JustFloat(JustFloatParser::new()),
-            StreamProtocol::FireWater => Self::FireWater(FireWaterParser::new()),
-            StreamProtocol::RegexKv => Self::RegexKv(RegexKvParser::new(regex_pattern)),
-            StreamProtocol::CustomStruct => {
-                Self::CustomStruct(CustomStructParser::new(struct_schema.unwrap_or_default()))
+            StreamProtocol::JustFloat => Ok(Self::JustFloat(JustFloatParser::new())),
+            StreamProtocol::FireWater => Ok(Self::FireWater(FireWaterParser::new(echo_parsed_lines))),
+            StreamProtocol::RegexKv => {
+                RegexKvParser::new(regex_pattern, echo_parsed_lines)
+                    .map(Self::RegexKv)
+                    .map_err(AppError::Message)
             }
+            StreamProtocol::CustomStruct => {
+                Ok(Self::CustomStruct(CustomStructParser::new(
+                    struct_schema.unwrap_or_default(),
+                )))
+            }
+            StreamProtocol::RawData => Ok(Self::RawData(RawDataParser::new())),
         }
     }
 
@@ -50,6 +63,7 @@ impl FrameDecoder {
             Self::FireWater(p) => p.push_bytes(data),
             Self::RegexKv(p) => p.push_bytes(data),
             Self::CustomStruct(p) => (p.push_bytes(data), Vec::new()),
+            Self::RawData(p) => p.push_bytes(data),
         }
     }
 
@@ -59,6 +73,7 @@ impl FrameDecoder {
             Self::FireWater(p) => p.dropped_segments,
             Self::RegexKv(p) => p.dropped_segments,
             Self::CustomStruct(p) => p.dropped_segments,
+            Self::RawData(p) => p.dropped_segments,
         }
     }
 }

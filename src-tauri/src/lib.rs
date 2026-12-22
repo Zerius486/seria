@@ -40,6 +40,7 @@ pub fn run() {
             commands::disconnect_port,
             commands::set_metrics_channels,
             commands::set_fft_config,
+            commands::set_derived_channels,
             commands::set_hex_capture,
             commands::set_control_signals,
             commands::send_payload,

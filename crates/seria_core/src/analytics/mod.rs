@@ -1,3 +1,4 @@
+pub mod derived;
 pub mod fft;
 
 use serde::Serialize;
@@ -47,6 +48,9 @@ pub struct ControlAnalytics {
     abs_sum: f64,
     iae_sum: f64,
     last_ref: Option<f32>,
+    ref_min: Option<f32>,
+    ref_max: Option<f32>,
+    ref_noise_ewma: f32,
     step_threshold: f32,
     active_step: Option<StepCapture>,
 }
@@ -61,6 +65,9 @@ impl ControlAnalytics {
             abs_sum: 0.0,
             iae_sum: 0.0,
             last_ref: None,
+            ref_min: None,
+            ref_max: None,
+            ref_noise_ewma: 0.0,
             step_threshold,
             active_step: None,
         }
@@ -68,7 +75,8 @@ impl ControlAnalytics {
 
     /// Feeds one (ref, actual, dt_s) sample in O(1) time.
     pub fn push_sample(&mut self, ref_val: f32, actual_val: f32, dt_s: f32) {
-        let dt_ms = dt_s * 1000.0;
+        let safe_dt = dt_s.max(1e-5);
+        let dt_ms = safe_dt * 1000.0;
         let err = ref_val - actual_val;
 
         if self.window.len() >= self.window_cap {
@@ -85,13 +93,28 @@ impl ControlAnalytics {
         let ae64 = e64.abs();
         self.sq_sum += e64 * e64;
         self.abs_sum += ae64;
-        self.iae_sum += ae64 * dt_s as f64;
-        self.window.push_back(SamplePoint { err, dt_s });
+        self.iae_sum += ae64 * safe_dt as f64;
+        self.window.push_back(SamplePoint { err, dt_s: safe_dt });
+
+        self.ref_min = Some(self.ref_min.map_or(ref_val, |m| m.min(ref_val)));
+        self.ref_max = Some(self.ref_max.map_or(ref_val, |m| m.max(ref_val)));
 
         if let Some(prev_r) = self.last_ref {
-            if (ref_val - prev_r).abs() >= self.step_threshold {
+            let delta = (ref_val - prev_r).abs();
+            let (eff_thresh, amp_factor) = if self.step_threshold > 0.0 {
+                (self.step_threshold, 0.5)
+            } else {
+                let span = match (self.ref_min, self.ref_max) {
+                    (Some(lo), Some(hi)) => (hi - lo).abs(),
+                    _ => 0.0,
+                };
+                let thresh = (self.ref_noise_ewma * 6.0).max(span * 0.05).max(1e-3);
+                (thresh, 0.4)
+            };
+
+            if delta >= eff_thresh {
                 let amp = ref_val - actual_val;
-                if amp.abs() >= self.step_threshold * 0.5 {
+                if amp.abs() >= eff_thresh * amp_factor {
                     self.active_step = Some(StepCapture {
                         initial_actual: actual_val,
                         target: ref_val,
@@ -104,15 +127,19 @@ impl ControlAnalytics {
                         samples: vec![(0.0, actual_val)],
                     });
                 }
+            } else if delta.is_finite() {
+                // Track small fluctuations only so real steps don't inflate the noise floor.
+                self.ref_noise_ewma = self.ref_noise_ewma * 0.95 + delta * 0.05;
             }
         }
         self.last_ref = Some(ref_val);
 
         if let Some(step) = self.active_step.as_mut() {
-            if step.elapsed_ms <= 2500.0 && (ref_val - step.target).abs() < 1e-2 {
+            let hold_tol = (step.step_amp.abs() * 0.01).max(1e-4);
+            if step.elapsed_ms <= 2500.0 && (ref_val - step.target).abs() <= hold_tol {
                 step.elapsed_ms += dt_ms;
                 let t_s = (step.elapsed_ms / 1000.0) as f64;
-                step.itae_sum += t_s * ae64 * dt_s as f64;
+                step.itae_sum += t_s * ae64 * safe_dt as f64;
                 let progress = (actual_val - step.initial_actual) / step.step_amp;
                 if step.t10_ms.is_none() && progress >= 0.10 {
                     step.t10_ms = Some(step.elapsed_ms);
@@ -219,5 +246,33 @@ mod tests {
         assert!(m.settling_time_ms.is_some());
         assert_eq!(m.steady_state_err, Some(0.0));
         assert!(m.rmse > 0.0 && m.mae > 0.0 && m.iae > 0.0 && m.itae > 0.0);
+    }
+
+    #[test]
+    fn adaptive_threshold_detects_small_si_steps() {
+        for target in [1.57f32, 0.5f32] {
+            let mut ca = ControlAnalytics::new(1000, 0.0);
+            for _ in 0..20 {
+                ca.push_sample(0.0, 0.0, 0.005);
+            }
+            for i in 0..120 {
+                let progress = if i < 10 {
+                    i as f32 / 10.0
+                } else if i < 25 {
+                    1.0 + 0.12 * ((i - 10) as f32 / 15.0)
+                } else if i < 50 {
+                    1.12 - 0.12 * ((i - 25) as f32 / 25.0)
+                } else {
+                    1.0
+                };
+                ca.push_sample(target, target * progress, 0.005);
+            }
+            let m = ca.metrics();
+            let os = m.overshoot_pct.expect("adaptive overshoot detected");
+            assert!((os - 12.0).abs() < 0.8, "target={target}, OS={os}");
+            assert!(m.rise_time_ms.is_some());
+            assert!(m.settling_time_ms.is_some());
+            assert!(m.steady_state_err.is_some_and(|e| e < 1e-4));
+        }
     }
 }

@@ -46,11 +46,13 @@ function renderAnsiLine(text: string) {
   });
 }
 
-function formatHexRows(bytes: number[]): { offset: string; hex: string; ascii: string }[] {
+const MAX_VISIBLE_HEX_ROWS = 512;
+
+function formatHexRows(bytes: number[], baseOffset = 0): { offset: string; hex: string; ascii: string }[] {
   const rows: { offset: string; hex: string; ascii: string }[] = [];
   for (let i = 0; i < bytes.length; i += 16) {
     const chunk = bytes.slice(i, i + 16);
-    const offset = i.toString(16).padStart(8, "0").toUpperCase();
+    const offset = (baseOffset + i).toString(16).padStart(8, "0").toUpperCase();
     const hex = chunk
       .map((b) => b.toString(16).padStart(2, "0").toUpperCase())
       .join(" ")
@@ -85,10 +87,13 @@ export function TerminalWidget() {
 
   useEffect(() => {
     void setHexCaptureEnabled(viewMode === "hex");
-    return () => {
-      if (viewMode === "hex") void setHexCaptureEnabled(false);
-    };
   }, [viewMode, setHexCaptureEnabled]);
+
+  useEffect(() => {
+    return () => {
+      void setHexCaptureEnabled(false);
+    };
+  }, [setHexCaptureEnabled]);
 
   useEffect(() => {
     if (viewMode !== "hex") return;
@@ -107,10 +112,19 @@ export function TerminalWidget() {
     }
   }, [logs, filterText]);
 
-  const hexRows = useMemo(() => {
+  const hexView = useMemo(() => {
     void hexTick;
-    return formatHexRows(telemetryBus.getRawHex());
+    const raw = telemetryBus.getRawHex();
+    const maxVisibleBytes = MAX_VISIBLE_HEX_ROWS * 16;
+    const startIdx = Math.max(0, raw.length - maxVisibleBytes);
+    const alignedStart = Math.floor(startIdx / 16) * 16;
+    return {
+      totalBytes: raw.length,
+      truncated: alignedStart > 0,
+      rows: formatHexRows(raw.slice(alignedStart), alignedStart),
+    };
   }, [hexTick]);
+  const hexRows = hexView.rows;
 
   useEffect(() => {
     if (!autoScroll || !scrollContainerRef.current) return;
@@ -127,7 +141,8 @@ export function TerminalWidget() {
   const handleExportTerminal = async () => {
     const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     if (viewMode === "hex") {
-      const content = hexRows.map((r) => `${r.offset}  ${r.hex}  ${r.ascii}`).join("\n");
+      const fullRows = formatHexRows(telemetryBus.getRawHex());
+      const content = fullRows.map((r) => `${r.offset}  ${r.hex}  ${r.ascii}`).join("\n");
       await saveExport(`seria_hex_${ts}.txt`, content + "\n");
     } else {
       const content = filteredLogs
@@ -294,6 +309,11 @@ export function TerminalWidget() {
           </div>
         ) : (
           <div className="space-y-0.5 whitespace-pre">
+            {hexView.truncated && (
+              <div className="text-[10px] text-[var(--text-muted)] pb-1 border-b border-[var(--border-subtle)] mb-1">
+                仅渲染末尾 {MAX_VISIBLE_HEX_ROWS * 16} B（缓冲共 {hexView.totalBytes} B，导出包含全部）
+              </div>
+            )}
             {hexRows.map((r) => (
               <div key={r.offset} className="flex gap-3">
                 <span className="text-[var(--text-muted)]">{r.offset}</span>

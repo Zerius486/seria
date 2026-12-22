@@ -5,7 +5,8 @@ export type StreamProtocol =
   | "just_float"
   | "fire_water"
   | "regex_kv"
-  | "custom_struct";
+  | "custom_struct"
+  | "raw_data";
 
 export type ChecksumKind =
   | "none"
@@ -72,6 +73,8 @@ export interface ConnectConfig {
   autoReconnect: boolean;
   regexPattern?: string;
   structSchema?: StructSchema;
+  echoParsedLines?: boolean;
+  derivedChannels?: DerivedChannelDef[];
   dtr?: boolean;
   rts?: boolean;
 }
@@ -117,6 +120,7 @@ export type TelemetryEvent =
       timestampsMs: number[];
       channelCount: number;
       channels: number[][];
+      derivedChannels?: number[][];
       metrics: ControlMetrics;
       frameRateHz: number;
       droppedFrames: number;

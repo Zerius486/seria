@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import uPlot from "uplot";
 import { CustomSelect, type SelectOption } from "../../components/ui/CustomSelect";
-import { getChannelColorVar, getChannelLabel, telemetryBus } from "../../lib/telemetryBus";
+import {
+  getChannelColorVar,
+  getChannelLabel,
+  MAX_RAW_CHANNELS,
+  telemetryBus,
+} from "../../lib/telemetryBus";
 import { useAppStore } from "../../stores/useAppStore";
 import type { FftFrame } from "../../types/telemetry";
 
@@ -21,18 +26,20 @@ export function FftWidget() {
   const theme = useAppStore((s) => s.theme);
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
+  const derivedChannels = useAppStore((s) => s.derivedChannels);
   const fftChannel = useAppStore((s) => s.fftChannel);
   const fftWindowSize = useAppStore((s) => s.fftWindowSize);
+  const setFftEnabled = useAppStore((s) => s.setFftEnabled);
   const setFftParams = useAppStore((s) => s.setFftParams);
 
   const [peakInfo, setPeakInfo] = useState<{ freq: number; db: number } | null>(null);
 
   useEffect(() => {
-    void setFftParams(fftChannel, fftWindowSize, true);
+    void setFftEnabled(true);
     return () => {
-      void setFftParams(fftChannel, fftWindowSize, false);
+      void setFftEnabled(false);
     };
-  }, [fftChannel, fftWindowSize, setFftParams]);
+  }, [setFftEnabled]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -115,10 +122,19 @@ export function FftWidget() {
     };
   }, [theme, fftChannel]);
 
-  const chOptions: SelectOption[] = Array.from({ length: channelCount }, (_, i) => ({
-    value: String(i),
-    label: getChannelLabel(i, channelAliases),
-  }));
+  const chOptions: SelectOption[] = [
+    ...Array.from({ length: channelCount }, (_, i) => ({
+      value: String(i),
+      label: getChannelLabel(i, channelAliases, derivedChannels),
+    })),
+    ...derivedChannels
+      .filter((d) => d.enabled)
+      .map((d) => ({
+        value: String(MAX_RAW_CHANNELS + d.id),
+        label: getChannelLabel(MAX_RAW_CHANNELS + d.id, channelAliases, derivedChannels),
+        badge: "V",
+      })),
+  ];
 
   return (
     <div className="flex flex-col h-full min-h-0">
@@ -127,7 +143,7 @@ export function FftWidget() {
           <CustomSelect
             value={String(fftChannel)}
             options={chOptions}
-            onChange={(v) => void setFftParams(Number(v), fftWindowSize, true)}
+            onChange={(v) => void setFftParams(Number(v), fftWindowSize)}
             className="w-24"
             menuWidthClass="w-32"
           />
@@ -139,7 +155,7 @@ export function FftWidget() {
                 <button
                   key={sz}
                   type="button"
-                  onClick={() => void setFftParams(fftChannel, sz, true)}
+                  onClick={() => void setFftParams(fftChannel, sz)}
                   className="px-1.5 py-0.2 rounded cursor-pointer transition"
                   style={{
                     backgroundColor: active

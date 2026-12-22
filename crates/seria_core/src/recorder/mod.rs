@@ -133,7 +133,9 @@ enum RecordMsg {
         seq: u32,
         values: Vec<f32>,
     },
+    FrameBatch(Vec<(f64, u32, Vec<f32>)>),
     Marker {
+        elapsed_ms: f64,
         label: String,
         note: String,
     },
@@ -178,6 +180,28 @@ impl RecorderTap {
         }
     }
 
+    pub fn push_batch_frames(&self, batch: Vec<(f64, u32, Vec<f32>)>) {
+        if batch.is_empty() || !self.is_active() {
+            return;
+        }
+        let count = batch.len() as u64;
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(sender) = guard.as_ref() {
+            match sender.try_send(RecordMsg::FrameBatch(batch)) {
+                Ok(()) => {
+                    self.frames.fetch_add(count, Ordering::Relaxed);
+                }
+                Err(TrySendError::Full(_)) => {
+                    self.dropped.fetch_add(count, Ordering::Relaxed);
+                }
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+    }
+
     pub fn set_decoder_dropped(&self, count: u64) {
         self.decoder_dropped.store(count, Ordering::Relaxed);
     }
@@ -191,6 +215,8 @@ struct ActiveRecorder {
     session_dir: PathBuf,
     mcap_path: PathBuf,
     started_at: Instant,
+    last_rel_t_us: Arc<AtomicU64>,
+    has_frames: Arc<AtomicBool>,
     tx: Sender<RecordMsg>,
     handle: Option<JoinHandle<Result<RecordingSummary, AppError>>>,
 }
@@ -245,6 +271,15 @@ impl RecorderManager {
         }
         self.tap.active.store(true, Ordering::SeqCst);
 
+        let session_start_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        let last_rel_t_us = Arc::new(AtomicU64::new(0));
+        let has_frames = Arc::new(AtomicBool::new(false));
+        let last_rel_t_us_bg = last_rel_t_us.clone();
+        let has_frames_bg = has_frames.clone();
+
         let tap_dropped = self.tap.dropped.clone();
         let tap_markers = self.tap.markers.clone();
         let session_dir_c = session_dir.clone();
@@ -258,11 +293,14 @@ impl RecorderManager {
                     file,
                     config,
                     iso_utc,
+                    session_start_unix_ns,
                     session_dir_c,
                     mcap_path_c,
                     meta_path,
                     tap_dropped,
                     tap_markers,
+                    last_rel_t_us_bg,
+                    has_frames_bg,
                 )
             })
             .map_err(AppError::Io)?;
@@ -271,6 +309,8 @@ impl RecorderManager {
             session_dir: session_dir.clone(),
             mcap_path: mcap_path.clone(),
             started_at: Instant::now(),
+            last_rel_t_us,
+            has_frames,
             tx,
             handle: Some(handle),
         });
@@ -301,16 +341,22 @@ impl RecorderManager {
             label.trim().to_string()
         };
         let elapsed_ms = rec.started_at.elapsed().as_secs_f64() * 1000.0;
+        let reported_t_ms = if rec.has_frames.load(Ordering::Acquire) {
+            rec.last_rel_t_us.load(Ordering::Acquire) as f64 / 1000.0
+        } else {
+            elapsed_ms
+        };
 
         rec.tx
             .send(RecordMsg::Marker {
+                elapsed_ms,
                 label: clean_label.clone(),
                 note: note.clone(),
             })
             .map_err(|_| AppError::Message("录制线程已退出".into()))?;
 
         Ok(RecordMarker {
-            t_ms: elapsed_ms,
+            t_ms: reported_t_ms,
             label: clean_label,
             note,
         })
@@ -468,11 +514,14 @@ fn run_recorder_worker(
     file: File,
     config: RecordStartConfig,
     iso_utc: String,
+    session_start_unix_ns: u64,
     session_dir: PathBuf,
     mcap_path: PathBuf,
     meta_path: PathBuf,
     tap_dropped: Arc<AtomicU64>,
     tap_markers: Arc<AtomicU64>,
+    last_rel_t_us: Arc<AtomicU64>,
+    has_frames: Arc<AtomicBool>,
 ) -> Result<RecordingSummary, AppError> {
     let mut writer = Writer::new(BufWriter::new(file))
         .map_err(|e| AppError::Message(format!("MCAP 初始化失败: {e}")))?;
@@ -508,45 +557,69 @@ fn run_recorder_worker(
     let mut tracker = CaptureQualityTracker::new(config.nominal_rate_hz);
     let mut markers_list: Vec<RecordMarker> = Vec::new();
     let mut marker_seq = 0u32;
-    let mut last_t_ms = 0.0f64;
-    let mut last_ns = 0u64;
+    let mut first_frame_t_ms: Option<f64> = None;
+    let mut last_rel_t_ms = 0.0f64;
+    let mut last_ns = session_start_unix_ns;
     let mut decoder_dropped = 0u64;
 
     while let Ok(msg) = rx.recv() {
         match msg {
             RecordMsg::Frame { t_ms, seq, values } => {
-                let clean_t = if t_ms.is_finite() && t_ms >= 0.0 {
-                    t_ms
-                } else {
-                    last_t_ms
-                };
-                last_t_ms = clean_t;
-                tracker.observe(clean_t);
-
-                let raw_ns = (clean_t * 1_000_000.0).round() as u64;
-                let log_ns = raw_ns.max(last_ns);
-                last_ns = log_ns;
-
-                let payload = encode_frame_json(clean_t, seq, &values, &alias_keys);
-                let header = MessageHeader {
-                    channel_id: telemetry_ch_id,
-                    sequence: seq,
-                    log_time: log_ns,
-                    publish_time: log_ns,
-                };
-                if let Err(e) = writer.write_to_known_channel(&header, payload.as_bytes()) {
-                    return Err(AppError::Message(format!("MCAP 写入帧失败: {e}")));
+                write_frame_record(
+                    &mut writer,
+                    telemetry_ch_id,
+                    &alias_keys,
+                    &mut tracker,
+                    session_start_unix_ns,
+                    &mut first_frame_t_ms,
+                    &mut last_rel_t_ms,
+                    &mut last_ns,
+                    &last_rel_t_us,
+                    &has_frames,
+                    t_ms,
+                    seq,
+                    &values,
+                )?;
+            }
+            RecordMsg::FrameBatch(batch) => {
+                for (t_ms, seq, values) in batch {
+                    write_frame_record(
+                        &mut writer,
+                        telemetry_ch_id,
+                        &alias_keys,
+                        &mut tracker,
+                        session_start_unix_ns,
+                        &mut first_frame_t_ms,
+                        &mut last_rel_t_ms,
+                        &mut last_ns,
+                        &last_rel_t_us,
+                        &has_frames,
+                        t_ms,
+                        seq,
+                        &values,
+                    )?;
                 }
             }
-            RecordMsg::Marker { label, note } => {
+            RecordMsg::Marker {
+                elapsed_ms,
+                label,
+                note,
+            } => {
+                let marker_t_ms = if first_frame_t_ms.is_some() {
+                    last_rel_t_ms
+                } else {
+                    elapsed_ms.max(0.0)
+                };
                 let marker = RecordMarker {
-                    t_ms: last_t_ms,
+                    t_ms: marker_t_ms,
                     label,
                     note,
                 };
                 let payload = serde_json::to_string(&marker)
                     .map_err(|e| AppError::Message(format!("Marker 序列化失败: {e}")))?;
-                let log_ns = ((last_t_ms.max(0.0) * 1_000_000.0).round() as u64).max(last_ns);
+                let log_ns = session_start_unix_ns
+                    .saturating_add((marker_t_ms * 1_000_000.0).round() as u64)
+                    .max(last_ns);
                 last_ns = log_ns;
                 marker_seq += 1;
                 let header = MessageHeader {
@@ -639,6 +712,52 @@ fn run_recorder_worker(
         markers: markers_list.len(),
         quality,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_frame_record(
+    writer: &mut Writer<BufWriter<File>>,
+    telemetry_ch_id: u16,
+    alias_keys: &[Option<String>],
+    tracker: &mut CaptureQualityTracker,
+    session_start_unix_ns: u64,
+    first_frame_t_ms: &mut Option<f64>,
+    last_rel_t_ms: &mut f64,
+    last_ns: &mut u64,
+    last_rel_t_us: &AtomicU64,
+    has_frames: &AtomicBool,
+    t_ms: f64,
+    seq: u32,
+    values: &[f32],
+) -> Result<(), AppError> {
+    let clean_t = if t_ms.is_finite() {
+        t_ms
+    } else {
+        first_frame_t_ms.unwrap_or(0.0) + *last_rel_t_ms
+    };
+    let t0 = *first_frame_t_ms.get_or_insert(clean_t);
+    let rel_t_ms = (clean_t - t0).max(0.0).max(*last_rel_t_ms);
+    *last_rel_t_ms = rel_t_ms;
+    last_rel_t_us.store((rel_t_ms * 1000.0).round() as u64, Ordering::Release);
+    has_frames.store(true, Ordering::Release);
+
+    tracker.observe(rel_t_ms);
+
+    let log_ns = session_start_unix_ns
+        .saturating_add((rel_t_ms * 1_000_000.0).round() as u64)
+        .max(*last_ns);
+    *last_ns = log_ns;
+
+    let payload = encode_frame_json(rel_t_ms, seq, values, alias_keys);
+    let header = MessageHeader {
+        channel_id: telemetry_ch_id,
+        sequence: seq,
+        log_time: log_ns,
+        publish_time: log_ns,
+    };
+    writer
+        .write_to_known_channel(&header, payload.as_bytes())
+        .map_err(|e| AppError::Message(format!("MCAP 写入帧失败: {e}")))
 }
 
 pub(crate) fn build_telemetry_schema(channels: &[ChannelMetaInfo]) -> String {
@@ -1001,6 +1120,93 @@ mod tests {
         let lines: Vec<&str> = csv_text.lines().collect();
         assert_eq!(lines.len(), 201);
         assert_eq!(lines[0], "time_s,ref_vel (rad/s),act_vel (rad/s)");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn aligns_frames_markers_gaps_and_csv_on_zero_based_timeline_with_unix_log_time() {
+        let tmp = std::env::temp_dir().join(format!(
+            "seria_rec_align_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mgr = RecorderManager::default();
+        let tap = mgr.tap();
+        mgr.start(RecordStartConfig {
+            output_dir: Some(tmp.to_string_lossy().into_owned()),
+            label: Some("align".into()),
+            source_kind: "serial".into(),
+            endpoint: "/dev/ttyACM0".into(),
+            protocol: "just_float".into(),
+            timebase_mode: "host_time".into(),
+            nominal_rate_hz: 1000.0,
+            channels: vec![ChannelMetaInfo {
+                index: 0,
+                alias: "pos".into(),
+                unit: "rad".into(),
+            }],
+        })
+        .unwrap();
+
+        // Simulate starting recording 5 minutes (300_000 ms) after connection opened.
+        let mut batch1 = Vec::new();
+        for seq in 0..50u32 {
+            batch1.push((300_000.0 + seq as f64, seq, vec![seq as f32 * 0.1]));
+        }
+        tap.push_batch_frames(batch1);
+        thread::sleep(std::time::Duration::from_millis(20));
+
+        let returned_marker = mgr.add_marker("step".into(), "late start".into()).unwrap();
+        assert!(
+            returned_marker.t_ms < 1000.0,
+            "marker t_ms should be 0-based, got {}",
+            returned_marker.t_ms
+        );
+
+        let mut batch2 = Vec::new();
+        for seq in 50..100u32 {
+            let offset = if seq >= 70 { 15.0 } else { 0.0 };
+            batch2.push((300_000.0 + seq as f64 + offset, seq, vec![seq as f32 * 0.1]));
+        }
+        tap.push_batch_frames(batch2);
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        let summary = mgr.stop().unwrap();
+        assert_eq!(summary.frames, 100);
+        assert!(
+            summary.quality.gap_segments[0].start_ms < 200.0,
+            "gap segment should be 0-based, got {:?}",
+            summary.quality.gap_segments[0]
+        );
+
+        let meta_raw = fs::read_to_string(&summary.meta_path).unwrap();
+        let meta: SessionManifest = serde_json::from_str(&meta_raw).unwrap();
+        assert_eq!(meta.markers.len(), 1);
+        assert!(
+            (meta.markers[0].t_ms - 49.0).abs() < 1.0,
+            "manifest marker should align to last frame 49ms, got {}",
+            meta.markers[0].t_ms
+        );
+
+        let bytes = fs::read(&summary.mcap_path).unwrap();
+        let mut first_log_ns = None;
+        let mut first_t_ms = None;
+        for msg in MessageStream::new(&bytes).unwrap() {
+            let m = msg.unwrap();
+            if m.channel.topic == "/seria/telemetry" {
+                first_log_ns = Some(m.log_time);
+                let v: Value = serde_json::from_slice(&m.data).unwrap();
+                first_t_ms = v.get("t_ms").and_then(|x| x.as_f64());
+                break;
+            }
+        }
+        assert!(first_log_ns.unwrap() > 1_700_000_000_000_000_000);
+        assert_eq!(first_t_ms, Some(0.0));
 
         let _ = fs::remove_dir_all(&tmp);
     }

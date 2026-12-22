@@ -5,7 +5,7 @@ export const MAX_RAW_CHANNELS = 16;
 export const MAX_DERIVED_CHANNELS = 4;
 export const TOTAL_CHANNELS = MAX_RAW_CHANNELS + MAX_DERIVED_CHANNELS;
 export const RING_CAPACITY = 65536;
-const HEX_RING_CAPACITY = 4096;
+const HEX_RING_CAPACITY = 65536;
 
 export function getChannelColorVar(idx: number): string {
   return `--ch-${idx % 8}`;
@@ -82,12 +82,18 @@ class TelemetryBus {
   pushBatch(
     timestampsMs: number[],
     incomingChannels: number[][],
-    channelCount: number
+    channelCount: number,
+    incomingDerived?: number[][]
   ) {
     if (this.paused || timestampsMs.length === 0) return;
     if (channelCount > 0 && channelCount <= MAX_RAW_CHANNELS) {
       this.detectedChannels = channelCount;
     }
+
+    const useBackendDerived =
+      Array.isArray(incomingDerived) &&
+      incomingDerived.length === MAX_DERIVED_CHANNELS &&
+      incomingDerived.every((arr) => arr.length >= timestampsMs.length);
 
     const len = timestampsMs.length;
     for (let i = 0; i < len; i++) {
@@ -100,23 +106,27 @@ class TelemetryBus {
         this.channels[c][slot] = incomingChannels[c]?.[i] ?? 0;
       }
 
-      // Compute active virtual derived channels V0..V3 -> slots 16..19
+      // Prefer backend-evaluated derived channels V0..V3 -> slots 16..19 so frontend matches FFT/metrics.
       for (let d = 0; d < MAX_DERIVED_CHANNELS; d++) {
-        const def = this.derivedDefs.find((x) => x.id === d);
         let val = 0;
-        if (def && def.enabled) {
-          const a = this.channels[def.chA]?.[slot] ?? 0;
-          const b = this.channels[def.chB]?.[slot] ?? 0;
-          const c = this.channels[def.chC]?.[slot] ?? 0;
-          if (def.op === "diff") {
-            val = a - b;
-          } else if (def.op === "deriv") {
-            const prevA = this.hasPrevDeriv
-              ? this.lastRawForDeriv[def.chA] ?? a
-              : a;
-            val = (a - prevA) / dt;
-          } else if (def.op === "norm3") {
-            val = Math.hypot(a, b, c);
+        if (useBackendDerived) {
+          val = incomingDerived![d]?.[i] ?? 0;
+        } else {
+          const def = this.derivedDefs.find((x) => x.id === d);
+          if (def && def.enabled) {
+            const a = this.channels[def.chA]?.[slot] ?? 0;
+            const b = this.channels[def.chB]?.[slot] ?? 0;
+            const c = this.channels[def.chC]?.[slot] ?? 0;
+            if (def.op === "diff") {
+              val = a - b;
+            } else if (def.op === "deriv") {
+              const prevA = this.hasPrevDeriv
+                ? this.lastRawForDeriv[def.chA] ?? a
+                : a;
+              val = (a - prevA) / dt;
+            } else if (def.op === "norm3") {
+              val = Math.hypot(a, b, c);
+            }
           }
         }
         this.channels[MAX_RAW_CHANNELS + d][slot] = Number.isFinite(val) ? val : 0;

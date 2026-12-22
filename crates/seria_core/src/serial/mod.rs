@@ -6,6 +6,10 @@ use crate::agent::state::{
     AgentBridgeConfig, AgentBridgeStatus, AgentSharedState, ConnectionSnapshot,
     WorkspaceSyncPayload,
 };
+use crate::analytics::derived::{
+    DerivedChannelDef, DerivedEvaluator, MAX_DERIVED_CHANNELS, MAX_RAW_CHANNELS,
+    TOTAL_STREAM_CHANNELS,
+};
 use crate::analytics::fft::{FftAnalyzer, FftFrame};
 use crate::analytics::{ControlAnalytics, ControlMetrics};
 use crate::error::AppError;
@@ -32,11 +36,12 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const MAX_STREAM_CHANNELS: usize = 16;
+const MAX_STREAM_CHANNELS: usize = MAX_RAW_CHANNELS;
+const MAX_HEX_FLUSH_BYTES: usize = 65_536;
 const FLUSH_INTERVAL: Duration = Duration::from_micros(8_000);
 const METRICS_INTERVAL: Duration = Duration::from_millis(80);
 const FFT_INTERVAL: Duration = Duration::from_millis(100);
-const HEX_INTERVAL: Duration = Duration::from_millis(80);
+const HEX_INTERVAL: Duration = Duration::from_millis(40);
 
 fn default_timebase_mode() -> String {
     "fixed_rate".to_string()
@@ -94,6 +99,10 @@ pub struct ConnectConfig {
     #[serde(default)]
     pub struct_schema: Option<StructSchema>,
     #[serde(default)]
+    pub echo_parsed_lines: bool,
+    #[serde(default)]
+    pub derived_channels: Vec<DerivedChannelDef>,
+    #[serde(default)]
     pub dtr: Option<bool>,
     #[serde(default)]
     pub rts: Option<bool>,
@@ -131,6 +140,8 @@ pub enum TelemetryEvent {
         #[serde(rename = "channelCount")]
         channel_count: usize,
         channels: Vec<Vec<f32>>,
+        #[serde(rename = "derivedChannels")]
+        derived_channels: Vec<Vec<f32>>,
         metrics: ControlMetrics,
         #[serde(rename = "frameRateHz")]
         frame_rate_hz: f32,
@@ -477,6 +488,8 @@ pub struct SessionManager {
     analytics_dirty: Arc<AtomicBool>,
     fft_config: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
+    derived_config: Arc<Mutex<Vec<DerivedChannelDef>>>,
+    derived_dirty: Arc<AtomicBool>,
     hex_capture: Arc<AtomicBool>,
     pub recorder: RecorderManager,
     pub agent_state: Arc<AgentSharedState>,
@@ -493,6 +506,8 @@ impl Default for SessionManager {
             analytics_dirty: Arc::new(AtomicBool::new(false)),
             fft_config: Arc::new(Mutex::new(FftConfig::default())),
             fft_dirty: Arc::new(AtomicBool::new(false)),
+            derived_config: Arc::new(Mutex::new(Vec::new())),
+            derived_dirty: Arc::new(AtomicBool::new(false)),
             hex_capture: Arc::new(AtomicBool::new(false)),
             recorder: RecorderManager::default(),
             agent_state: Arc::new(AgentSharedState::default()),
@@ -554,8 +569,8 @@ impl SessionManager {
             .lock()
             .map_err(|_| AppError::Message("Analytics lock poisoned".into()))?;
         *guard = (
-            ref_channel.min(MAX_STREAM_CHANNELS - 1),
-            actual_channel.min(MAX_STREAM_CHANNELS - 1),
+            ref_channel.min(TOTAL_STREAM_CHANNELS - 1),
+            actual_channel.min(TOTAL_STREAM_CHANNELS - 1),
         );
         self.analytics_dirty.store(true, Ordering::SeqCst);
         Ok(())
@@ -573,10 +588,20 @@ impl SessionManager {
             .map_err(|_| AppError::Message("FFT lock poisoned".into()))?;
         *guard = FftConfig {
             enabled,
-            channel: channel.min(MAX_STREAM_CHANNELS - 1),
+            channel: channel.min(TOTAL_STREAM_CHANNELS - 1),
             window_size,
         };
         self.fft_dirty.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn set_derived_channels(&self, defs: Vec<DerivedChannelDef>) -> Result<(), AppError> {
+        let mut guard = self
+            .derived_config
+            .lock()
+            .map_err(|_| AppError::Message("Derived channel lock poisoned".into()))?;
+        *guard = defs;
+        self.derived_dirty.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -674,6 +699,21 @@ impl SessionManager {
     ) -> Result<(), AppError> {
         self.disconnect()?;
 
+        // Validate protocol configuration (e.g. Regex KV syntax) before opening ports or spawning threads.
+        let _ = FrameDecoder::try_new(
+            config.protocol,
+            config.regex_pattern.as_deref(),
+            config.struct_schema.clone(),
+            config.echo_parsed_lines,
+        )?;
+
+        if !config.derived_channels.is_empty() {
+            if let Ok(mut d) = self.derived_config.lock() {
+                *d = config.derived_channels.clone();
+            }
+            self.derived_dirty.store(true, Ordering::SeqCst);
+        }
+
         let source_kind = config.source_kind.clone();
         let endpoint = config.endpoint.clone();
         let protocol_label = format!("{:?}", config.protocol).to_ascii_lowercase();
@@ -698,6 +738,8 @@ impl SessionManager {
         let ch_dirty = self.analytics_dirty.clone();
         let fft_cfg = self.fft_config.clone();
         let fft_dirty = self.fft_dirty.clone();
+        let derived_cfg = self.derived_config.clone();
+        let derived_dirty = self.derived_dirty.clone();
         let hex_cap = self.hex_capture.clone();
         let rec_tap = self.recorder.tap();
         let agent_st = self.agent_state.clone();
@@ -720,6 +762,8 @@ impl SessionManager {
                             ch_dirty,
                             fft_cfg,
                             fft_dirty,
+                            derived_cfg,
+                            derived_dirty,
                             hex_cap,
                             rec_tap,
                             agent_st,
@@ -753,6 +797,8 @@ impl SessionManager {
                             ch_dirty,
                             fft_cfg,
                             fft_dirty,
+                            derived_cfg,
+                            derived_dirty,
                             hex_cap,
                             rec_tap,
                             agent_st,
@@ -789,6 +835,8 @@ impl SessionManager {
                             ch_dirty,
                             fft_cfg,
                             fft_dirty,
+                            derived_cfg,
+                            derived_dirty,
                             hex_cap,
                             rec_tap,
                             agent_st,
@@ -849,6 +897,8 @@ impl SessionManager {
                             ch_dirty,
                             fft_cfg,
                             fft_dirty,
+                            derived_cfg,
+                            derived_dirty,
                             hex_cap,
                             rec_tap,
                             agent_st,
@@ -888,6 +938,8 @@ impl SessionManager {
                             ch_dirty,
                             fft_cfg,
                             fft_dirty,
+                            derived_cfg,
+                            derived_dirty,
                             hex_cap,
                             rec_tap,
                             agent_st,
@@ -1214,10 +1266,74 @@ fn open_configured_serial(
     Ok(port)
 }
 
+/// 1D phase-locked de-jitter filter for `host_time` bursts.
+/// Smooths USB-CDC 4..16ms read chunking and sub-millisecond back-to-back reads into
+/// strictly monotonic timestamps while preserving genuine physical dropouts.
+struct HostTimePll {
+    est_dt_ms: f64,
+    last_burst_ms: Option<f64>,
+    last_emitted_ms: Option<f64>,
+}
+
+impl HostTimePll {
+    fn new(nominal_rate_hz: f32) -> Self {
+        let est_dt_ms = (1000.0 / nominal_rate_hz.max(1.0) as f64).clamp(0.02, 1000.0);
+        Self {
+            est_dt_ms,
+            last_burst_ms: None,
+            last_emitted_ms: None,
+        }
+    }
+
+    fn assign_burst(&mut self, burst_now_ms: f64, count: usize) -> Vec<f64> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Some(prev_burst) = self.last_burst_ms else {
+            let start = (burst_now_ms - (count - 1) as f64 * self.est_dt_ms).max(0.0);
+            let out: Vec<f64> = (0..count).map(|i| start + i as f64 * self.est_dt_ms).collect();
+            self.last_burst_ms = Some(burst_now_ms);
+            self.last_emitted_ms = out.last().copied();
+            return out;
+        };
+
+        let prev_out = self.last_emitted_ms.unwrap_or(prev_burst);
+        let elapsed = (burst_now_ms - prev_burst).max(0.0);
+        let expected_span = self.est_dt_ms * count as f64;
+        self.last_burst_ms = Some(burst_now_ms);
+
+        if elapsed > (expected_span + self.est_dt_ms * 4.0).max(25.0) {
+            let start = (burst_now_ms - (count - 1) as f64 * self.est_dt_ms)
+                .max(prev_out + self.est_dt_ms);
+            let out: Vec<f64> = (0..count).map(|i| start + i as f64 * self.est_dt_ms).collect();
+            self.last_emitted_ms = out.last().copied();
+            return out;
+        }
+
+        if elapsed > 0.05 {
+            let sample_dt = elapsed / count as f64;
+            self.est_dt_ms = (0.92 * self.est_dt_ms + 0.08 * sample_dt).clamp(0.02, 1000.0);
+        }
+
+        let err_ms = burst_now_ms - (prev_out + self.est_dt_ms * count as f64);
+        let step_ms = (self.est_dt_ms + (err_ms * 0.05) / count as f64)
+            .clamp(self.est_dt_ms * 0.8, self.est_dt_ms * 1.25)
+            .max(0.005);
+
+        let out: Vec<f64> = (0..count)
+            .map(|i| prev_out + (i + 1) as f64 * step_ms)
+            .collect();
+        self.last_emitted_ms = out.last().copied();
+        out
+    }
+}
+
 struct StreamPipeline {
     decoder: FrameDecoder,
     analytics: ControlAnalytics,
     fft: FftAnalyzer,
+    derived: DerivedEvaluator,
+    host_pll: HostTimePll,
     recorder_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
     timebase_mode: String,
@@ -1227,9 +1343,13 @@ struct StreamPipeline {
     last_raw_ch_ts: Option<f64>,
     ch_ts_wrap_offset: f64,
     last_emitted_t_ms: Option<f64>,
+    prev_frame_t_ms: Option<f64>,
+    effective_dt_ms: f64,
+    dt_samples: u32,
     frame_seq: u32,
     batch_t: Vec<f64>,
     batch_ch: Vec<Vec<f32>>,
+    batch_derived: Vec<Vec<f32>>,
     detected_channels: usize,
     hex_buf: Vec<u8>,
     last_flush: Instant,
@@ -1251,30 +1371,44 @@ impl StreamPipeline {
         recorder_tap: RecorderTap,
         agent_state: Arc<AgentSharedState>,
     ) -> Self {
+        let mut derived = DerivedEvaluator::new();
+        derived.set_defs(config.derived_channels.clone());
+        let nominal_hz = config.sample_rate_hz.max(1.0);
+        let decoder = FrameDecoder::try_new(
+            config.protocol,
+            config.regex_pattern.as_deref(),
+            config.struct_schema.clone(),
+            config.echo_parsed_lines,
+        )
+        .unwrap_or_else(|_| FrameDecoder::RawData(crate::protocol::raw_data::RawDataParser::new()));
         Self {
-            decoder: FrameDecoder::new(
-                config.protocol,
-                config.regex_pattern.as_deref(),
-                config.struct_schema.clone(),
-            ),
-            analytics: ControlAnalytics::new(2000, 5.0),
+            decoder,
+            analytics: ControlAnalytics::new(2000, 0.0),
             fft: FftAnalyzer::new(),
+            derived,
+            host_pll: HostTimePll::new(nominal_hz),
             recorder_tap,
             agent_state,
             timebase_mode: config.timebase_mode.clone(),
-            sample_rate_hz: config.sample_rate_hz.max(1.0),
+            sample_rate_hz: nominal_hz,
             timestamp_channel: config.timestamp_channel.min(MAX_STREAM_CHANNELS - 1),
             fixed_time_ms: 0.0,
             last_raw_ch_ts: None,
             ch_ts_wrap_offset: 0.0,
             last_emitted_t_ms: None,
+            prev_frame_t_ms: None,
+            effective_dt_ms: (1000.0 / nominal_hz as f64).clamp(0.02, 1000.0),
+            dt_samples: 0,
             frame_seq: 0,
             batch_t: Vec::with_capacity(64),
             batch_ch: (0..MAX_STREAM_CHANNELS)
                 .map(|_| Vec::with_capacity(64))
                 .collect(),
+            batch_derived: (0..MAX_DERIVED_CHANNELS)
+                .map(|_| Vec::with_capacity(64))
+                .collect(),
             detected_channels: initial_channels.clamp(1, MAX_STREAM_CHANNELS),
-            hex_buf: Vec::with_capacity(1024),
+            hex_buf: Vec::with_capacity(4096),
             last_flush: Instant::now(),
             stats_timer: Instant::now(),
             metrics_timer: Instant::now(),
@@ -1323,9 +1457,19 @@ impl StreamPipeline {
     ) {
         self.bytes_in_window += bytes.len();
         self.agent_state.push_raw_rx(bytes);
-        if hex_capture && self.hex_buf.len() < 2048 {
-            let take = bytes.len().min(2048 - self.hex_buf.len());
-            self.hex_buf.extend_from_slice(&bytes[..take]);
+        if hex_capture && !bytes.is_empty() {
+            if bytes.len() >= MAX_HEX_FLUSH_BYTES {
+                self.hex_buf.clear();
+                self.hex_buf
+                    .extend_from_slice(&bytes[bytes.len() - MAX_HEX_FLUSH_BYTES..]);
+            } else {
+                let overflow =
+                    (self.hex_buf.len() + bytes.len()).saturating_sub(MAX_HEX_FLUSH_BYTES);
+                if overflow > 0 {
+                    self.hex_buf.drain(..overflow);
+                }
+                self.hex_buf.extend_from_slice(bytes);
+            }
         }
 
         let (frames, logs) = self.decoder.push_bytes(bytes);
@@ -1338,44 +1482,77 @@ impl StreamPipeline {
             });
         }
 
-        let dt_s = 1.0 / self.sample_rate_hz;
-        let dt_ms = 1000.0 / self.sample_rate_hz as f64;
-        let fcount = frames.len().max(1) as f64;
+        if frames.is_empty() {
+            return;
+        }
+
+        let nominal_dt_ms = 1000.0 / self.sample_rate_hz as f64;
+        let host_times = if self.timebase_mode == "host_time" {
+            self.host_pll.assign_burst(base_ms, frames.len())
+        } else {
+            Vec::new()
+        };
         let rec_active = self.recorder_tap.is_active();
+        let mut rec_batch: Vec<(f64, u32, Vec<f32>)> = if rec_active {
+            Vec::with_capacity(frames.len())
+        } else {
+            Vec::new()
+        };
 
         for (i, frame) in frames.into_iter().enumerate() {
             let n = frame.len().min(MAX_STREAM_CHANNELS);
             if n > self.detected_channels {
                 self.detected_channels = n;
             }
-            if let (Some(&r), Some(&a)) = (frame.get(ref_ch), frame.get(act_ch)) {
-                self.analytics.push_sample(r, a, dt_s);
-            }
-            if let Some(&fft_val) = frame.get(self.fft.channel) {
-                self.fft.push_sample(fft_val);
-            }
 
             let t_ms = match self.timebase_mode.as_str() {
-                "host_time" => base_ms + (i as f64 / fcount),
+                "host_time" => host_times.get(i).copied().unwrap_or(base_ms),
                 "channel" => {
                     if let Some(&raw_ts) = frame.get(self.timestamp_channel) {
-                        self.resolve_channel_time_ms(raw_ts as f64, dt_ms)
+                        self.resolve_channel_time_ms(raw_ts as f64, nominal_dt_ms)
                     } else {
                         let cur = self.fixed_time_ms;
-                        self.fixed_time_ms += dt_ms;
+                        self.fixed_time_ms += nominal_dt_ms;
                         cur
                     }
                 }
                 _ => {
                     let cur = self.fixed_time_ms;
-                    self.fixed_time_ms += dt_ms;
+                    self.fixed_time_ms += nominal_dt_ms;
                     cur
                 }
             };
 
+            let dt_s = if let Some(prev_t) = self.prev_frame_t_ms {
+                let raw_dt_ms = t_ms - prev_t;
+                if raw_dt_ms > 0.0 && raw_dt_ms < 500.0 {
+                    self.effective_dt_ms =
+                        (self.effective_dt_ms * 0.95 + raw_dt_ms * 0.05).clamp(0.02, 1000.0);
+                    self.dt_samples = self.dt_samples.saturating_add(1);
+                }
+                (raw_dt_ms / 1000.0).clamp(1e-5, 1.0) as f32
+            } else {
+                (nominal_dt_ms / 1000.0).clamp(1e-5, 1.0) as f32
+            };
+            self.prev_frame_t_ms = Some(t_ms);
+
+            let derived_vals = self.derived.eval(&frame[..n], dt_s);
+            let get_ch = |idx: usize| -> f32 {
+                if idx < MAX_STREAM_CHANNELS {
+                    frame.get(idx).copied().unwrap_or(0.0)
+                } else {
+                    derived_vals
+                        .get(idx - MAX_STREAM_CHANNELS)
+                        .copied()
+                        .unwrap_or(0.0)
+                }
+            };
+
+            self.analytics.push_sample(get_ch(ref_ch), get_ch(act_ch), dt_s);
+            self.fft.push_sample(get_ch(self.fft.channel));
+
             if rec_active {
-                self.recorder_tap
-                    .push_frame(t_ms, self.frame_seq, frame[..n].to_vec());
+                rec_batch.push((t_ms, self.frame_seq, frame[..n].to_vec()));
             }
             self.frame_seq = self.frame_seq.wrapping_add(1);
 
@@ -1388,7 +1565,19 @@ impl StreamPipeline {
             {
                 buf.push(frame.get(ch_idx).copied().unwrap_or(0.0));
             }
+            for (d_idx, buf) in self
+                .batch_derived
+                .iter_mut()
+                .enumerate()
+                .take(MAX_DERIVED_CHANNELS)
+            {
+                buf.push(derived_vals[d_idx]);
+            }
             self.frames_in_window += 1;
+        }
+
+        if rec_active {
+            self.recorder_tap.push_batch_frames(rec_batch);
         }
     }
 
@@ -1397,16 +1586,24 @@ impl StreamPipeline {
         ch_dirty: &Arc<AtomicBool>,
         fft_cfg: &Arc<Mutex<FftConfig>>,
         fft_dirty: &Arc<AtomicBool>,
+        derived_cfg: &Arc<Mutex<Vec<DerivedChannelDef>>>,
+        derived_dirty: &Arc<AtomicBool>,
         on_event: &Arc<dyn TelemetrySink>,
     ) {
         if ch_dirty.swap(false, Ordering::SeqCst) {
-            self.analytics = ControlAnalytics::new(2000, 5.0);
+            self.analytics = ControlAnalytics::new(2000, 0.0);
             self.cached_metrics = ControlMetrics::default();
         }
 
         if fft_dirty.swap(false, Ordering::SeqCst) {
             if let Ok(cfg) = fft_cfg.lock() {
                 self.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
+            }
+        }
+
+        if derived_dirty.swap(false, Ordering::SeqCst) {
+            if let Ok(defs) = derived_cfg.lock() {
+                self.derived.set_defs(defs.clone());
             }
         }
 
@@ -1425,8 +1622,8 @@ impl StreamPipeline {
         }
 
         if self.fft.enabled && self.fft_timer.elapsed() >= FFT_INTERVAL {
-            let fs = if self.frame_rate_hz > 20.0 && self.timebase_mode == "host_time" {
-                self.frame_rate_hz
+            let fs = if self.timebase_mode != "fixed_rate" && self.dt_samples >= 16 {
+                (1000.0 / self.effective_dt_ms) as f32
             } else {
                 self.sample_rate_hz
             };
@@ -1453,26 +1650,52 @@ impl StreamPipeline {
             for v in &mut self.batch_ch {
                 v.clear();
             }
+            let send_derived: Vec<Vec<f32>> = self
+                .batch_derived
+                .iter_mut()
+                .map(std::mem::take)
+                .collect();
 
             let dropped = self.decoder.dropped_frames();
             if self.recorder_tap.is_active() {
                 self.recorder_tap.set_decoder_dropped(dropped);
             }
 
-            self.agent_state.push_batch(
-                &send_t,
-                &send_ch,
-                self.detected_channels,
-                self.cached_metrics.clone(),
-                self.frame_rate_hz,
-                dropped,
-                self.rx_bytes_per_sec,
-            );
+            let has_active_derived = self.derived.defs().iter().any(|d| d.enabled);
+            if has_active_derived {
+                let mut combined: Vec<Vec<f32>> = Vec::with_capacity(TOTAL_STREAM_CHANNELS);
+                for c in 0..MAX_STREAM_CHANNELS {
+                    combined.push(send_ch.get(c).cloned().unwrap_or_default());
+                }
+                for d in &send_derived {
+                    combined.push(d.clone());
+                }
+                self.agent_state.push_batch(
+                    &send_t,
+                    &combined,
+                    self.detected_channels,
+                    self.cached_metrics.clone(),
+                    self.frame_rate_hz,
+                    dropped,
+                    self.rx_bytes_per_sec,
+                );
+            } else {
+                self.agent_state.push_batch(
+                    &send_t,
+                    &send_ch,
+                    self.detected_channels,
+                    self.cached_metrics.clone(),
+                    self.frame_rate_hz,
+                    dropped,
+                    self.rx_bytes_per_sec,
+                );
+            }
 
             let _ = on_event.send(TelemetryEvent::Batch {
                 timestamps_ms: send_t,
                 channel_count: self.detected_channels,
                 channels: send_ch,
+                derived_channels: send_derived,
                 metrics: self.cached_metrics.clone(),
                 frame_rate_hz: self.frame_rate_hz,
                 dropped_frames: dropped,
@@ -1492,6 +1715,8 @@ fn run_mock_loop(
     ch_dirty: Arc<AtomicBool>,
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
+    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
+    derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
@@ -1535,7 +1760,7 @@ fn run_mock_loop(
             next_tick = now;
         }
 
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &on_event);
+        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -1550,6 +1775,8 @@ fn run_udp_loop(
     ch_dirty: Arc<AtomicBool>,
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
+    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
+    derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
@@ -1605,7 +1832,7 @@ fn run_udp_loop(
             }
         }
 
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &on_event);
+        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
     }
 }
 
@@ -1619,6 +1846,8 @@ fn run_tcp_server_loop(
     ch_dirty: Arc<AtomicBool>,
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
+    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
+    derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
@@ -1677,7 +1906,7 @@ fn run_tcp_server_loop(
                             break;
                         }
                     }
-                    pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &on_event);
+                    pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
                 }
 
                 if let Ok(mut guard) = tx_slot.lock() {
@@ -1685,7 +1914,7 @@ fn run_tcp_server_loop(
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &on_event);
+                pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
@@ -1708,6 +1937,8 @@ fn run_tcp_client_loop(
     ch_dirty: Arc<AtomicBool>,
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
+    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
+    derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
@@ -1751,7 +1982,7 @@ fn run_tcp_client_loop(
                 break;
             }
         }
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &on_event);
+        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
     }
 }
 
@@ -1767,6 +1998,8 @@ fn run_serial_loop(
     ch_dirty: Arc<AtomicBool>,
     fft_cfg: Arc<Mutex<FftConfig>>,
     fft_dirty: Arc<AtomicBool>,
+    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
+    derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
@@ -1923,7 +2156,7 @@ fn run_serial_loop(
             }
         }
 
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &on_event);
+        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
     }
 
     ready.store(false, Ordering::Release);
@@ -1946,13 +2179,13 @@ mod tests {
 
         let mut buf = [0u8; 1024];
         let (n, _) = rx.recv_from(&mut buf).unwrap();
-        let mut jf = FrameDecoder::new(StreamProtocol::JustFloat, None, None);
+        let mut jf = FrameDecoder::try_new(StreamProtocol::JustFloat, None, None, false).unwrap();
         let (frames, _) = jf.push_bytes(&buf[..n]);
         assert_eq!(frames, vec![vec![1.25, -2.5, 3.75]]);
 
         tx.send_to(b"sim: 10.0, 20.5, -3.0\n", addr).unwrap();
         let (n2, _) = rx.recv_from(&mut buf).unwrap();
-        let mut fw = FrameDecoder::new(StreamProtocol::FireWater, None, None);
+        let mut fw = FrameDecoder::try_new(StreamProtocol::FireWater, None, None, false).unwrap();
         let (frames2, logs2) = fw.push_bytes(&buf[..n2]);
         assert!(logs2.is_empty());
         assert_eq!(frames2, vec![vec![10.0, 20.5, -3.0]]);
@@ -1972,7 +2205,7 @@ mod tests {
         let (mut srv, _) = listener.accept().unwrap();
         let mut buf = [0u8; 256];
         let n = srv.read(&mut buf).unwrap();
-        let mut dec = FrameDecoder::new(StreamProtocol::JustFloat, None, None);
+        let mut dec = FrameDecoder::try_new(StreamProtocol::JustFloat, None, None, false).unwrap();
         let (frames, _) = dec.push_bytes(&buf[..n]);
         assert_eq!(frames, vec![vec![42.0, 41.5]]);
         handle.join().unwrap();
@@ -2019,6 +2252,8 @@ mod tests {
             auto_reconnect: true,
             regex_pattern: None,
             struct_schema: None,
+            echo_parsed_lines: false,
+            derived_channels: Vec::new(),
             dtr: None,
             rts: None,
         };
@@ -2034,6 +2269,33 @@ mod tests {
         assert_eq!(t1, 65530.0);
         assert_eq!(t2, 65535.0);
         assert!((t3 - 65541.0).abs() < 1e-6, "expected 65541.0, got {t3}");
+    }
+
+    #[test]
+    fn host_time_pll_smooths_usb_bursts_and_preserves_gaps() {
+        let mut pll = HostTimePll::new(1000.0);
+        let mut all_t = Vec::new();
+        for b in 0..20 {
+            let burst_ms = 8.0 * (b + 1) as f64;
+            all_t.extend(pll.assign_burst(burst_ms, 8));
+        }
+        for w in all_t.windows(2) {
+            let dt = w[1] - w[0];
+            assert!(dt > 0.5 && dt < 1.5, "expected smooth ~1ms dt, got {dt}");
+        }
+
+        // Sub-millisecond back-to-back reads must stay strictly monotonic.
+        let prev = *all_t.last().unwrap();
+        let t_next = pll.assign_burst(prev + 0.1, 1);
+        assert!(t_next[0] > prev, "expected monotonic timestamp after sub-ms read");
+
+        // Real 100ms dropout must preserve a >80ms gap.
+        let after_gap = pll.assign_burst(t_next[0] + 100.0, 1);
+        assert!(
+            after_gap[0] - t_next[0] > 80.0,
+            "expected physical dropout preserved, got {}",
+            after_gap[0] - t_next[0]
+        );
     }
 
     fn make_usb_port(
@@ -2172,6 +2434,8 @@ mod tests {
             auto_reconnect: false,
             regex_pattern: None,
             struct_schema: None,
+            echo_parsed_lines: false,
+            derived_channels: Vec::new(),
             dtr: None,
             rts: None,
         };

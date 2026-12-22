@@ -22,7 +22,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const BACKEND_RING_CAP: usize = 65_536;
-pub const BACKEND_MAX_CHANNELS: usize = 16;
+pub const BACKEND_MAX_CHANNELS: usize = 20;
 pub const BACKEND_RAW_HEX_CAP: usize = 16_384;
 pub const BACKEND_LOG_CAP: usize = 512;
 

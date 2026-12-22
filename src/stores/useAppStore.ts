@@ -17,6 +17,7 @@ import {
   saveExportFile,
   sendPayload,
   setControlSignals,
+  setDerivedChannels,
   setFftConfig,
   setHexCapture,
   setMetricsChannels,
@@ -127,6 +128,7 @@ interface PersistedWorkspace {
   autoReconnect: boolean;
   regexPattern: string;
   structSchema: StructSchema;
+  echoParsedLines: boolean;
   channelAliases: Record<number, string>;
   channelUnits: Record<number, string>;
   derivedChannels: DerivedChannelDef[];
@@ -183,6 +185,7 @@ function saveWorkspace(state: AppState) {
       autoReconnect: state.autoReconnect,
       regexPattern: state.regexPattern,
       structSchema: state.structSchema,
+      echoParsedLines: state.echoParsedLines,
       channelAliases: state.channelAliases,
       channelUnits: state.channelUnits,
       derivedChannels: state.derivedChannels,
@@ -287,6 +290,7 @@ interface AppState {
   autoReconnect: boolean;
   regexPattern: string;
   structSchema: StructSchema;
+  echoParsedLines: boolean;
   dtr: boolean;
   rts: boolean;
   portSignalPresets: Record<string, { dtr: boolean; rts: boolean }>;
@@ -367,6 +371,7 @@ interface AppState {
     autoReconnect?: boolean;
     regexPattern?: string;
     structSchema?: StructSchema;
+    echoParsedLines?: boolean;
     estopPayload?: string;
     estopMode?: "text" | "hex";
     sessionsDir?: string;
@@ -374,7 +379,8 @@ interface AppState {
 
   toggleDtr: () => Promise<void>;
   toggleRts: () => Promise<void>;
-  setFftParams: (channel: number, windowSize: number, enabled?: boolean) => Promise<void>;
+  setFftEnabled: (enabled: boolean) => Promise<void>;
+  setFftParams: (channel: number, windowSize: number) => Promise<void>;
   setHexCaptureEnabled: (enabled: boolean) => Promise<void>;
   resetMetricsStats: () => Promise<void>;
   setAttitudeBinding: (partial: Partial<AttitudeBinding>) => void;
@@ -471,6 +477,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   autoReconnect: persisted.autoReconnect ?? true,
   regexPattern: persisted.regexPattern ?? "",
   structSchema: persisted.structSchema ?? DEFAULT_STRUCT_SCHEMA,
+  echoParsedLines: persisted.echoParsedLines ?? false,
   dtr: false,
   rts: false,
   portSignalPresets: persisted.portSignalPresets ?? {},
@@ -745,6 +752,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     try {
       await setMetricsChannels(state.metricsRefChannel, state.metricsActualChannel);
+      await setDerivedChannels(state.derivedChannels);
       const hasFftWidget = state.layout.some((item) => item.i === "fft");
       await setFftConfig(hasFftWidget, state.fftChannel, state.fftWindowSize);
       await setHexCapture(state.hexCapture);
@@ -765,6 +773,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           autoReconnect: state.autoReconnect,
           regexPattern: state.regexPattern || undefined,
           structSchema: state.structSchema,
+          echoParsedLines: state.echoParsedLines,
+          derivedChannels: state.derivedChannels,
           dtr: state.sourceKind === "serial" ? state.dtr : undefined,
           rts:
             state.sourceKind === "serial" && state.flowControl !== "hardware"
@@ -773,7 +783,12 @@ export const useAppStore = create<AppState>((set, get) => ({
         },
         (ev) => {
           if (ev.kind === "batch") {
-            telemetryBus.pushBatch(ev.timestampsMs, ev.channels, ev.channelCount);
+            telemetryBus.pushBatch(
+              ev.timestampsMs,
+              ev.channels,
+              ev.channelCount,
+              ev.derivedChannels
+            );
             const now = performance.now();
             if (now - lastUiStatsUpdate >= 100) {
               lastUiStatsUpdate = now;
@@ -910,12 +925,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  setFftParams: async (channel, windowSize, enabled = true) => {
+  setFftEnabled: async (enabled) => {
+    if (!isTauriRuntime()) return;
+    const { fftChannel, fftWindowSize } = get();
+    try {
+      await setFftConfig(enabled, fftChannel, fftWindowSize);
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+    }
+  },
+
+  setFftParams: async (channel, windowSize) => {
     set({ fftChannel: channel, fftWindowSize: windowSize });
     saveWorkspace(get());
     if (isTauriRuntime()) {
+      const hasFftWidget = get().layout.some((item) => item.i === "fft");
       try {
-        await setFftConfig(enabled, channel, windowSize);
+        await setFftConfig(hasFftWidget, channel, windowSize);
       } catch (err) {
         get().pushLog("ERR", String(err));
       }
@@ -1162,6 +1188,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     telemetryBus.setDerivedDefs(next);
     set({ derivedChannels: next });
     saveWorkspace(get());
+    if (isTauriRuntime()) {
+      void setDerivedChannels(next).catch((err) => get().pushLog("ERR", String(err)));
+    }
   },
 
   removeDerivedChannel: (id) => {
@@ -1169,6 +1198,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     telemetryBus.setDerivedDefs(next);
     set({ derivedChannels: next });
     saveWorkspace(get());
+    if (isTauriRuntime()) {
+      void setDerivedChannels(next).catch((err) => get().pushLog("ERR", String(err)));
+    }
   },
 
   addCustomSlider: (slider) => {
@@ -1390,6 +1422,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         autoReconnect: s.autoReconnect,
         regexPattern: s.regexPattern,
         structSchema: s.structSchema,
+        echoParsedLines: s.echoParsedLines,
         channelAliases: s.channelAliases,
         channelUnits: s.channelUnits,
         derivedChannels: s.derivedChannels,
@@ -1437,6 +1470,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         autoReconnect: parsed.autoReconnect ?? get().autoReconnect,
         regexPattern: parsed.regexPattern ?? get().regexPattern,
         structSchema: parsed.structSchema ?? get().structSchema,
+        echoParsedLines: parsed.echoParsedLines ?? get().echoParsedLines,
         channelAliases: parsed.channelAliases ?? get().channelAliases,
         channelUnits: parsed.channelUnits ?? get().channelUnits,
         derivedChannels: derived,

@@ -44,6 +44,7 @@ const PROTOCOL_OPTIONS: SelectOption[] = [
   { value: "fire_water", label: "FireWater", badge: "CSV", description: "逗号/空格分隔文本行" },
   { value: "regex_kv", label: "Regex KV", badge: "RE", description: "从任意日志中正则提取数值" },
   { value: "custom_struct", label: "Struct", badge: "RAW", description: "自定义二进制帧结构 + CRC" },
+  { value: "raw_data", label: "RawData", badge: "TXT", description: "纯串口/网络文本终端，不做波形解析" },
 ];
 
 const BAUD_OPTIONS: SelectOption[] = [

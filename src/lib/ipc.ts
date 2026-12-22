@@ -4,6 +4,7 @@ import type {
   AgentBridgeStatus,
   ChecksumKind,
   ConnectConfig,
+  DerivedChannelDef,
   PeriodicTxSpec,
   PortInfo,
   RecordMarker,
@@ -58,6 +59,12 @@ export async function setFftConfig(
     channel,
     windowSize,
   });
+}
+
+export async function setDerivedChannels(
+  defs: DerivedChannelDef[]
+): Promise<void> {
+  await invoke("set_derived_channels", { defs });
 }
 
 export async function setHexCapture(enabled: boolean): Promise<void> {

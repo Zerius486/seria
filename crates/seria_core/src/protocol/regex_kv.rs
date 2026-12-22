@@ -1,29 +1,31 @@
 use regex::Regex;
 
-const DEFAULT_NUMBER_PATTERN: &str = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?";
+const DEFAULT_KV_PATTERN: &str =
+    r"(?:^|[\s,;])[a-zA-Z_][a-zA-Z0-9_]*\s*[:=]\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)";
 
 #[derive(Debug)]
 pub struct RegexKvParser {
     buffer: Vec<u8>,
     regex: Regex,
+    echo_parsed_lines: bool,
     pub valid_frames: u64,
     pub dropped_segments: u64,
 }
 
 impl RegexKvParser {
-    pub fn new(pattern: Option<&str>) -> Self {
-        let compiled = pattern
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .and_then(|p| Regex::new(p).ok())
-            .unwrap_or_else(|| Regex::new(DEFAULT_NUMBER_PATTERN).expect("valid default regex"));
+    pub fn new(pattern: Option<&str>, echo_parsed_lines: bool) -> Result<Self, String> {
+        let compiled = match pattern.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => Regex::new(p).map_err(|e| format!("正则表达式语法错误: {e}"))?,
+            None => Regex::new(DEFAULT_KV_PATTERN).expect("valid default KV regex"),
+        };
 
-        Self {
+        Ok(Self {
             buffer: Vec::with_capacity(4096),
             regex: compiled,
+            echo_parsed_lines,
             valid_frames: 0,
             dropped_segments: 0,
-        }
+        })
     }
 
     pub fn push_bytes(&mut self, data: &[u8]) -> (Vec<Vec<f32>>, Vec<String>) {
@@ -64,6 +66,9 @@ impl RegexKvParser {
             if !values.is_empty() {
                 self.valid_frames += 1;
                 frames.push(values);
+                if self.echo_parsed_lines {
+                    logs.push(trimmed.to_string());
+                }
             } else {
                 logs.push(trimmed.to_string());
             }
@@ -83,14 +88,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_kv_and_default_numbers() {
-        let mut p = RegexKvParser::new(Some(r"[a-zA-Z_]+=(-?\d+(?:\.\d+)?)"));
+    fn extracts_kv_and_default_kv_without_key_digits() {
+        let mut p = RegexKvParser::new(Some(r"[a-zA-Z_]+=(-?\d+(?:\.\d+)?)"), false).unwrap();
         let (f, l) = p.push_bytes(b"SYSTEM READY\nref=45.0 act=44.62 err=-0.38\n");
         assert_eq!(l, vec!["SYSTEM READY"]);
         assert_eq!(f, vec![vec![45.0, 44.62, -0.38]]);
 
-        let mut p_def = RegexKvParser::new(None);
-        let (f2, _) = p_def.push_bytes(b"v0: 1.5, v1: -2.0\n");
-        assert_eq!(f2, vec![vec![0.0, 1.5, 1.0, -2.0]]);
+        let mut p_def = RegexKvParser::new(None, false).unwrap();
+        let (f2, l2) = p_def.push_bytes(b"v0: 1.5, v1: -2.0\n");
+        assert_eq!(f2, vec![vec![1.5, -2.0]]);
+        assert!(l2.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_regex_without_fallback() {
+        let err = RegexKvParser::new(Some("([unclosed"), false).unwrap_err();
+        assert!(err.contains("正则表达式语法错误"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn echoes_parsed_lines_when_enabled() {
+        let mut p = RegexKvParser::new(None, true).unwrap();
+        let (f, l) = p.push_bytes(b"kp=1.25 ki=0.05\n");
+        assert_eq!(f, vec![vec![1.25, 0.05]]);
+        assert_eq!(l, vec!["kp=1.25 ki=0.05"]);
     }
 }

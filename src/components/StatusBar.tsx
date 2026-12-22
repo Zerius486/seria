@@ -14,6 +14,7 @@ const PROTO_LABELS: Record<string, string> = {
   fire_water: "FireWater CSV",
   regex_kv: "Regex KV",
   custom_struct: "Struct Binary",
+  raw_data: "RawData",
 };
 
 export function StatusBar() {

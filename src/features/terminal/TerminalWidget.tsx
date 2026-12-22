@@ -14,7 +14,7 @@ const TX_CHECKSUM_OPTIONS: SelectOption[] = [
   { value: "xor8", label: "+XOR8" },
 ];
 
-const ANSI_COLORS: Record<number, string> = {
+const ANSI_COLORS_DARK: Record<number, string> = {
   31: "#ef4444",
   32: "#22c55e",
   33: "#eab308",
@@ -27,15 +27,29 @@ const ANSI_COLORS: Record<number, string> = {
   96: "#67e8f9",
 };
 
-function renderAnsiLine(text: string) {
+const ANSI_COLORS_LIGHT: Record<number, string> = {
+  31: "#b91c1c",
+  32: "#15803d",
+  33: "#a16207",
+  34: "#1d4ed8",
+  35: "#7e22ce",
+  36: "#0e7490",
+  91: "#dc2626",
+  92: "#16a34a",
+  93: "#ca8a04",
+  96: "#0891b2",
+};
+
+function renderAnsiLine(text: string, theme: "dark" | "light") {
   if (!text.includes("\x1b[")) return text;
+  const palette = theme === "light" ? ANSI_COLORS_LIGHT : ANSI_COLORS_DARK;
   const parts = text.split(/(\x1b\[[0-9;]*m)/g);
   let curColor: string | undefined;
   return parts.map((part, idx) => {
     const match = part.match(/^\x1b\[([0-9;]*)m$/);
     if (match) {
       const code = Number(match[1].split(";").pop() || 0);
-      curColor = code === 0 ? undefined : ANSI_COLORS[code];
+      curColor = code === 0 ? undefined : palette[code];
       return null;
     }
     return (
@@ -66,6 +80,7 @@ function formatHexRows(bytes: number[], baseOffset = 0): { offset: string; hex: 
 }
 
 export function TerminalWidget() {
+  const theme = useAppStore((s) => s.theme);
   const logs = useAppStore((s) => s.logs);
   const clearLogs = useAppStore((s) => s.clearLogs);
   const dispatchPayload = useAppStore((s) => s.dispatchPayload);
@@ -297,7 +312,7 @@ export function TerminalWidget() {
                     {entry.level}
                   </span>
                   <span className="text-[var(--text-primary)]">
-                    {renderAnsiLine(entry.message)}
+                    {renderAnsiLine(entry.message, theme)}
                   </span>
                 </div>
               );

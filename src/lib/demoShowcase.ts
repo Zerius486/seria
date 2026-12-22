@@ -452,14 +452,20 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
   telemetryBus.setPaused(false);
   telemetryBus.clear();
 
+  const themeParam =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("theme")
+      : null;
+  const theme: "light" | "dark" = themeParam === "dark" ? "dark" : "light";
+
   let refreshFft: FftFrame | null = null;
   let tailSample: number[] = [];
 
   if (scene === "workbench") {
     const pid = buildPidDataset();
-    document.documentElement.dataset.theme = "dark";
+    document.documentElement.dataset.theme = theme;
     useAppStore.setState({
-      theme: "dark",
+      theme,
       activePreset: "standard",
       layout: PRESET_LAYOUTS.standard.map((x) => ({ ...x })),
       connected: true,
@@ -538,9 +544,9 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
   } else if (scene === "analysis") {
     const imu = buildImuDataset();
     refreshFft = imu.fft;
-    document.documentElement.dataset.theme = "dark";
+    document.documentElement.dataset.theme = theme;
     useAppStore.setState({
-      theme: "dark",
+      theme,
       activePreset: "analysis",
       layout: [
         { i: "scope_1", x: 0, y: 0, w: 16, h: 13, minW: 8, minH: 6 },
@@ -620,9 +626,9 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
     tailSample = imu.channels.map((c) => c[SAMPLE_COUNT - 1]);
   } else {
     const pid = buildPidDataset();
-    document.documentElement.dataset.theme = "light";
+    document.documentElement.dataset.theme = theme;
     useAppStore.setState({
-      theme: "light",
+      theme,
       activePreset: "standard",
       layout: [
         { i: "scope_1", x: 0, y: 0, w: 14, h: 13, minW: 8, minH: 6 },

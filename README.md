@@ -4,11 +4,11 @@
 
 ## 界面预览
 
-![seria 深色主工作台：双示波器、实时控制指标、ANSI 终端与后台无损录制](docs/screenshots/workbench-dark.png)
+![seria 主工作台：双示波器、实时控制指标、ANSI 终端与后台无损录制](docs/screenshots/workbench-light.png)
 
-| 频谱分析与 3D 姿态（`UDP` 监听 · 深色主题） | 滑块调参与二进制指令（`COM4` · 浅色主题） |
+| 频谱分析与 3D 姿态（`UDP` 监听） | 滑块调参与二进制指令（`COM4`） |
 | --- | --- |
-| ![实时 FFT 频谱与 3D 姿态指示](docs/screenshots/analysis-dark.png) | ![浅色主题下的自定义 Text/HEX 滑块与终端](docs/screenshots/controls-light.png) |
+| ![实时 FFT 频谱与 3D 姿态指示](docs/screenshots/analysis-light.png) | ![自定义 Text/HEX 滑块与串口终端](docs/screenshots/controls-light.png) |
 
 ## 核心特性
 

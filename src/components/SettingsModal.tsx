@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Check, Copy, Download, FolderOpen, Plus, ShieldAlert, Trash2, Upload, X } from "lucide-react";
+import { Check, Copy, Download, Eye, EyeOff, FolderOpen, Plus, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 import { CustomSelect, type SelectOption } from "./ui/CustomSelect";
 import { Switch } from "./ui/Switch";
+import { buildAnalysisSnippet, type AnalysisSnippetLang } from "../lib/codeSnippets";
 import { t } from "../lib/i18n";
 import { isTauriRuntime, pickDirectoryPath } from "../lib/ipc";
 import { MAX_DERIVED_CHANNELS, MAX_RAW_CHANNELS } from "../lib/telemetryBus";
@@ -16,16 +17,21 @@ import type {
   SerialStopBits,
   StructFieldType,
   TimebaseMode,
+  UdpMirrorMode,
 } from "../types/telemetry";
 
-const MCP_CONFIG_SNIPPET = `{
-  "mcpServers": {
-    "seria": {
-      "command": "seria",
-      "args": ["--mcp"]
-    }
-  }
-}`;
+const MIRROR_MODE_OPTIONS: SelectOption[] = [
+  { value: "just_float", label: "JustFloat f32", description: "解码后小端 f32 + 尾帧 00 00 80 7F" },
+  { value: "raw", label: "Raw Bytes", description: "零解析转发原始 RX 字节流" },
+];
+
+const ANALYSIS_SNIPPET_TABS: { id: AnalysisSnippetLang; label: string }[] = [
+  { id: "py_ndjson", label: "Python Stream" },
+  { id: "py_f32", label: "NumPy f32" },
+  { id: "py_udp", label: "UDP Mirror" },
+  { id: "matlab", label: "MATLAB" },
+  { id: "mcp", label: "MCP stdio" },
+];
 
 const AGENT_POLICY_OPTIONS: SelectOption[] = [
   { value: "disabled", label: "仅只读观测 (默认安全)", description: "允许读取原始数据与录包，禁止串口下发" },
@@ -134,8 +140,14 @@ export function SettingsModal() {
   const agentBridgeConfig = useAppStore((s) => s.agentBridgeConfig);
   const agentBridgeStatus = useAppStore((s) => s.agentBridgeStatus);
   const updateAgentBridgeConfig = useAppStore((s) => s.updateAgentBridgeConfig);
+  const udpMirrorConfig = useAppStore((s) => s.udpMirrorConfig);
+  const udpMirrorStatus = useAppStore((s) => s.udpMirrorStatus);
+  const updateUdpMirrorConfig = useAppStore((s) => s.updateUdpMirrorConfig);
   const [importMsg, setImportMsg] = useState<string | null>(null);
   const [mcpCopied, setMcpCopied] = useState(false);
+  const [tokenVisible, setTokenVisible] = useState(false);
+  const [tokenCopied, setTokenCopied] = useState(false);
+  const [analysisLang, setAnalysisLang] = useState<AnalysisSnippetLang>("py_ndjson");
   const [showAll64, setShowAll64] = useState(false);
 
   if (!open) return null;
@@ -149,11 +161,32 @@ export function SettingsModal() {
     }
   }
 
+  const activeApiPort = agentBridgeStatus?.running
+    ? agentBridgeStatus.port
+    : agentBridgeConfig.port;
+  const activeApiToken = agentBridgeStatus?.token ?? "";
+  const analysisSnippet = buildAnalysisSnippet(
+    analysisLang,
+    activeApiPort,
+    activeApiToken,
+    udpMirrorConfig.targetPort
+  );
+
   const copyMcpSnippet = async () => {
     try {
-      await navigator.clipboard.writeText(MCP_CONFIG_SNIPPET);
+      await navigator.clipboard.writeText(analysisSnippet);
       setMcpCopied(true);
       setTimeout(() => setMcpCopied(false), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setTokenCopied(true);
+      setTimeout(() => setTokenCopied(false), 1500);
     } catch {
       // ignore clipboard errors
     }
@@ -742,13 +775,69 @@ export function SettingsModal() {
 
           {tab === "agent" && (
             <div className="space-y-3">
+              {/* Local UDP Mirror */}
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="font-medium text-[var(--text-primary)]">
+                      Local UDP Mirror (127.0.0.1)
+                    </div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      零 SDK 无背压旁路转发，任意 Python / MATLAB / PlotJuggler / 自定义分析端可直接收包。
+                    </div>
+                  </div>
+                  <Switch
+                    checked={udpMirrorConfig.enabled}
+                    onChange={(v) => void updateUdpMirrorConfig({ enabled: v })}
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">目标本机端口</label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={udpMirrorConfig.targetPort}
+                      onChange={(e) => {
+                        const p = Math.max(1024, Math.min(65535, Number(e.target.value) || 19000));
+                        void updateUdpMirrorConfig({ targetPort: p });
+                      }}
+                      className="w-full px-2.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-[var(--text-muted)]">转发格式</label>
+                    <CustomSelect
+                      value={udpMirrorConfig.mode}
+                      options={MIRROR_MODE_OPTIONS}
+                      onChange={(v) => void updateUdpMirrorConfig({ mode: v as UdpMirrorMode })}
+                      className="w-full"
+                      menuWidthClass="w-60"
+                    />
+                  </div>
+                  <div className="text-[11px] font-num text-[var(--text-muted)] pb-1">
+                    {udpMirrorStatus?.running ? (
+                      <span>
+                        <span className="text-[var(--success)]">● 转发中</span>
+                        {" · "}
+                        {udpMirrorStatus.forwardedPackets} pkt / {udpMirrorStatus.droppedPackets} drop
+                      </span>
+                    ) : (
+                      <span>未启用</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Local External API & Stream */}
               <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between gap-3">
                 <div>
                   <div className="font-medium text-[var(--text-primary)]">
-                    本地 MCP / Agent 调试桥接 (127.0.0.1)
+                    Local External API &amp; Stream (127.0.0.1)
                   </div>
                   <div className="text-[11px] text-[var(--text-muted)]">
-                    仅监听本机回环并使用随机 Bearer Token，使外部 AI Agent 无需抢占串口即可实时观测与编排录包。
+                    提供 JSON-RPC、/api/v1/status、/api/v1/stream（NDJSON / 二进制 f32）及 MCP stdio 入口，未订阅时热路径零锁开销。
                   </div>
                 </div>
                 <Switch
@@ -761,7 +850,7 @@ export function SettingsModal() {
                 <div className="p-2.5 rounded-lg border border-[var(--danger)]/45 bg-[var(--danger-soft)] flex items-center gap-2 text-[11px] text-[var(--danger)]">
                   <ShieldAlert className="w-4 h-4 shrink-0" />
                   <span>
-                    已由 E-STOP 触发硬件安全熔断并锁死 Agent 下发；请在下方重新选择策略以人工解锁。
+                    已由 E-STOP 触发硬件安全熔断并锁死外部下发；请在下方重新选择策略或复位后解锁。
                   </span>
                 </div>
               )}
@@ -784,7 +873,7 @@ export function SettingsModal() {
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] text-[var(--text-muted)]">
-                      回环端口 (状态:{" "}
+                      首选端口 (实际:{" "}
                       <span
                         style={{
                           color: agentBridgeStatus?.running
@@ -792,8 +881,9 @@ export function SettingsModal() {
                             : "var(--text-muted)",
                         }}
                       >
-                        {agentBridgeStatus?.running ? "运行中" : "已停止"}
+                        {agentBridgeStatus?.running ? activeApiPort : "已停止"}
                       </span>
+                      {agentBridgeStatus?.portFallback ? " · 已回退" : ""}
                       )
                     </label>
                     <input
@@ -809,6 +899,45 @@ export function SettingsModal() {
                     />
                   </div>
                 </div>
+
+                {agentBridgeStatus?.running && activeApiToken && (
+                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-subtle)] text-[11px]">
+                    <span className="text-[var(--text-muted)] shrink-0">Bearer Token</span>
+                    <code className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-[10.5px] text-[var(--text-primary)]">
+                      {tokenVisible ? activeApiToken : `${activeApiToken.slice(0, 6)}••••••••••••`}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => setTokenVisible((v) => !v)}
+                      className="p-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] cursor-pointer"
+                    >
+                      {tokenVisible ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(activeApiToken)}
+                      className="h-6 inline-flex items-center gap-1 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10.5px] cursor-pointer"
+                    >
+                      {tokenCopied ? <Check className="w-3 h-3 text-[var(--success)]" /> : <Copy className="w-3 h-3" />}
+                      <span>{tokenCopied ? "已复制" : "复制 Token"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copyText(String(activeApiPort))}
+                      className="h-6 inline-flex items-center gap-1 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10.5px] cursor-pointer"
+                    >
+                      <span>复制端口</span>
+                    </button>
+                    {agentBridgeStatus.discoveryPath && (
+                      <span
+                        title={agentBridgeStatus.discoveryPath}
+                        className="text-[10px] font-terminal text-[var(--text-muted)] truncate max-w-[260px]"
+                      >
+                        {agentBridgeStatus.discoveryPath}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
@@ -847,19 +976,31 @@ export function SettingsModal() {
               </div>
 
               <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-medium text-[var(--text-primary)]">
-                      MCP 客户端接入配置 (单二进制 stdio)
-                    </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">
-                      将下方配置添加到 Antigravity / Claude Code / Codex 的 mcpServers 中即可直接参与调试。
-                    </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] p-0.5 text-[10.5px]">
+                    {ANALYSIS_SNIPPET_TABS.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setAnalysisLang(st.id)}
+                        className="px-2 py-0.5 rounded font-medium cursor-pointer"
+                        style={{
+                          backgroundColor:
+                            analysisLang === st.id ? "var(--bg-elevated)" : "transparent",
+                          color:
+                            analysisLang === st.id
+                              ? "var(--text-primary)"
+                              : "var(--text-muted)",
+                        }}
+                      >
+                        {st.label}
+                      </button>
+                    ))}
                   </div>
                   <button
                     type="button"
                     onClick={() => void copyMcpSnippet()}
-                    className="h-7 inline-flex items-center gap-1 px-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] cursor-pointer"
+                    className="h-6 inline-flex items-center gap-1 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] cursor-pointer"
                   >
                     {mcpCopied ? (
                       <>
@@ -869,14 +1010,17 @@ export function SettingsModal() {
                     ) : (
                       <>
                         <Copy className="w-3 h-3" />
-                        <span>复制配置</span>
+                        <span>复制代码</span>
                       </>
                     )}
                   </button>
                 </div>
-                <pre className="p-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-[11px] leading-4 text-[var(--text-secondary)] overflow-x-auto select-all">
-                  {MCP_CONFIG_SNIPPET}
+                <pre className="p-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-[10.5px] leading-4 text-[var(--text-secondary)] overflow-x-auto select-all max-h-48">
+                  {analysisSnippet}
                 </pre>
+                <div className="text-[10.5px] text-[var(--text-muted)]">
+                  可配合任意支持 HTTP Stream、UDP 或 MCP stdio 的外部数据分析工作站、脚本或调试客户端使用。
+                </div>
               </div>
             </div>
           )}

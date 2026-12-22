@@ -15,6 +15,8 @@ import type {
   ReplayDataset,
   SessionStateSnapshot,
   TelemetryEvent,
+  UdpMirrorConfig,
+  UdpMirrorStatus,
 } from "../types/telemetry";
 
 export function isTauriRuntime(): boolean {
@@ -269,4 +271,14 @@ export async function resolveAgentAction(
   approved: boolean
 ): Promise<void> {
   await invoke("resolve_agent_action", { id, approved });
+}
+
+export async function configureUdpMirror(
+  config: UdpMirrorConfig
+): Promise<UdpMirrorStatus> {
+  return invoke<UdpMirrorStatus>("configure_udp_mirror", { config });
+}
+
+export async function getUdpMirrorStatus(): Promise<UdpMirrorStatus> {
+  return invoke<UdpMirrorStatus>("get_udp_mirror_status");
 }

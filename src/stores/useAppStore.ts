@@ -3,12 +3,14 @@ import type { Layout, LayoutItem } from "react-grid-layout";
 import {
   addRecordMarker,
   configureAgentBridge,
+  configureUdpMirror,
   connectPort,
   disconnectPort,
   exportMcapToCsv,
   getAgentBridgeStatus,
   getRecordingStatus,
   getSessionState,
+  getUdpMirrorStatus,
   isTauriRuntime,
   listPorts,
   loadReplayFile,
@@ -60,6 +62,8 @@ import type {
   StreamProtocol,
   StructSchema,
   TimebaseMode,
+  UdpMirrorConfig,
+  UdpMirrorStatus,
   WidgetId,
   WidgetInstance,
   WidgetKind,
@@ -272,6 +276,7 @@ interface PersistedWorkspace {
   portSignalPresets?: Record<string, { dtr: boolean; rts: boolean }>;
   sessionsDir: string;
   agentBridgeConfig: AgentBridgeConfig;
+  udpMirrorConfig?: UdpMirrorConfig;
   activePreset: PresetId;
   layout: LayoutItem[];
   tabs?: WorkspaceTab[];
@@ -287,6 +292,12 @@ const DEFAULT_AGENT_BRIDGE_CONFIG: AgentBridgeConfig = {
   txPolicy: "disabled",
   maxStepRatio: 0.25,
   minCooldownMs: 300,
+};
+
+const DEFAULT_UDP_MIRROR_CONFIG: UdpMirrorConfig = {
+  enabled: false,
+  targetPort: 19000,
+  mode: "just_float",
 };
 
 function migrateWorkspaceObject(
@@ -416,6 +427,7 @@ function saveWorkspace(state: AppState) {
       portSignalPresets: state.portSignalPresets,
       sessionsDir: state.sessionsDir,
       agentBridgeConfig: state.agentBridgeConfig,
+      udpMirrorConfig: state.udpMirrorConfig,
       activePreset: state.activePreset,
       layout: state.layout,
       tabs: state.tabs,
@@ -564,6 +576,8 @@ interface AppState {
 
   agentBridgeConfig: AgentBridgeConfig;
   agentBridgeStatus: AgentBridgeStatus | null;
+  udpMirrorConfig: UdpMirrorConfig;
+  udpMirrorStatus: UdpMirrorStatus | null;
   pendingAgentAction: PendingAgentAction | null;
 
   setSettingsOpen: (open: boolean) => void;
@@ -573,6 +587,8 @@ interface AppState {
 
   initAgentBridge: () => Promise<void>;
   updateAgentBridgeConfig: (partial: Partial<AgentBridgeConfig>) => Promise<void>;
+  updateUdpMirrorConfig: (partial: Partial<UdpMirrorConfig>) => Promise<void>;
+  refreshUdpMirrorStatus: () => Promise<void>;
   setPendingAgentAction: (action: PendingAgentAction | null) => void;
   resolvePendingAgentAction: (approved: boolean) => Promise<void>;
   applyAgentSliderVal: (id: string, val: number) => void;
@@ -804,6 +820,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     ...(persisted.agentBridgeConfig ?? {}),
   },
   agentBridgeStatus: null,
+  udpMirrorConfig: {
+    ...DEFAULT_UDP_MIRROR_CONFIG,
+    ...(persisted.udpMirrorConfig ?? {}),
+  },
+  udpMirrorStatus: null,
   pendingAgentAction: null,
 
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
@@ -821,6 +842,39 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ agentBridgeStatus: status });
     } catch (err) {
       get().pushLog("ERR", String(err));
+    }
+    try {
+      const mStatus = await configureUdpMirror(state.udpMirrorConfig);
+      set({ udpMirrorStatus: mStatus });
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+    }
+  },
+
+  updateUdpMirrorConfig: async (partial) => {
+    const next: UdpMirrorConfig = {
+      ...get().udpMirrorConfig,
+      ...partial,
+    };
+    set({ udpMirrorConfig: next });
+    saveWorkspace(get());
+    if (!isTauriRuntime()) return;
+    try {
+      const status = await configureUdpMirror(next);
+      set({ udpMirrorStatus: status });
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+      set({ errorMessage: String(err) });
+    }
+  },
+
+  refreshUdpMirrorStatus: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const status = await getUdpMirrorStatus();
+      set({ udpMirrorStatus: status });
+    } catch {
+      // ignore transient error
     }
   },
 
@@ -2085,6 +2139,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         estopMode: s.estopMode,
         // Intentionally strip local sessionsDir for portable sharing
         agentBridgeConfig: safeBridgeConfig,
+        udpMirrorConfig: s.udpMirrorConfig,
         activePreset: s.activePreset,
         layout: s.layout,
         tabs: s.tabs,
@@ -2155,6 +2210,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         estopMode: parsed.estopMode ?? get().estopMode,
         // Preserve local sessionsDir rather than trusting imported paths
         agentBridgeConfig: mergedBridge,
+        udpMirrorConfig: parsed.udpMirrorConfig
+          ? { ...DEFAULT_UDP_MIRROR_CONFIG, ...parsed.udpMirrorConfig }
+          : get().udpMirrorConfig,
         tabs: nextTabs,
         activeTabId: nextActiveTabId,
         widgets: nextWidgets,

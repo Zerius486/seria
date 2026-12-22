@@ -7,6 +7,7 @@ use seria_core::recorder::{
     export_mcap_to_csv as do_export_mcap_to_csv, load_replay_file as do_load_replay_file,
     RecordMarker, RecordStartConfig, RecordingStatus, RecordingSummary, ReplayDataset,
 };
+use seria_core::serial::mirror::{UdpMirrorConfig, UdpMirrorStatus};
 use seria_core::serial::ports::PortInfo;
 use seria_core::serial::{
     ConnectConfig, PeriodicTxSpec, SessionManager, SessionStateSnapshot, TelemetryEvent,
@@ -303,4 +304,20 @@ pub fn resolve_agent_action(
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
     state.resolve_agent_action(&id, approved)
+}
+
+#[tauri::command]
+pub async fn configure_udp_mirror(
+    config: UdpMirrorConfig,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<UdpMirrorStatus, AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.configure_udp_mirror(config)).await
+}
+
+#[tauri::command]
+pub fn get_udp_mirror_status(
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<UdpMirrorStatus, AppError> {
+    state.get_udp_mirror_status()
 }

@@ -1,3 +1,4 @@
+pub mod mirror;
 pub mod mock;
 pub mod ports;
 
@@ -6,6 +7,7 @@ use crate::agent::state::{
     AgentBridgeConfig, AgentBridgeStatus, AgentSharedState, ConnectionSnapshot,
     WorkspaceSyncPayload,
 };
+use mirror::{UdpMirrorConfig, UdpMirrorManager, UdpMirrorStatus, UdpMirrorTap};
 use crate::analytics::derived::{
     DerivedChannelDef, DerivedEvaluator, MAX_DERIVED_CHANNELS, MAX_RAW_CHANNELS,
     TOTAL_STREAM_CHANNELS,
@@ -496,6 +498,7 @@ pub struct SessionManager {
     derived_dirty: Arc<AtomicBool>,
     hex_capture: Arc<AtomicBool>,
     pub recorder: RecorderManager,
+    pub udp_mirror: UdpMirrorManager,
     pub agent_state: Arc<AgentSharedState>,
     agent_server: Mutex<AgentBridgeServer>,
     ui_emitter: Mutex<Option<Arc<dyn UiEventEmitter>>>,
@@ -514,6 +517,7 @@ impl Default for SessionManager {
             derived_dirty: Arc::new(AtomicBool::new(false)),
             hex_capture: Arc::new(AtomicBool::new(false)),
             recorder: RecorderManager::default(),
+            udp_mirror: UdpMirrorManager::default(),
             agent_state: Arc::new(AgentSharedState::default()),
             agent_server: Mutex::new(AgentBridgeServer::default()),
             ui_emitter: Mutex::new(None),
@@ -653,7 +657,17 @@ impl SessionManager {
         } else if need_rebind || !srv.is_running() {
             srv.start(&cfg, self.clone(), None)?;
         }
-        Ok(self.agent_state.status(srv.is_running()))
+        Ok(self.agent_state.status_with_runtime(
+            srv.is_running(),
+            if srv.is_running() {
+                Some(srv.bound_port())
+            } else {
+                None
+            },
+            srv.token(),
+            srv.discovery_path(),
+            srv.port_fallback(),
+        ))
     }
 
     pub fn get_agent_bridge_status(&self) -> Result<AgentBridgeStatus, AppError> {
@@ -661,7 +675,17 @@ impl SessionManager {
             .agent_server
             .lock()
             .map_err(|_| AppError::Message("Agent server lock poisoned".into()))?;
-        Ok(self.agent_state.status(srv.is_running()))
+        Ok(self.agent_state.status_with_runtime(
+            srv.is_running(),
+            if srv.is_running() {
+                Some(srv.bound_port())
+            } else {
+                None
+            },
+            srv.token(),
+            srv.discovery_path(),
+            srv.port_fallback(),
+        ))
     }
 
     pub fn sync_agent_workspace(&self, payload: WorkspaceSyncPayload) -> Result<(), AppError> {
@@ -674,9 +698,18 @@ impl SessionManager {
     }
 
     pub fn shutdown_agent_bridge(&self) {
+        self.udp_mirror.stop();
         if let Ok(mut srv) = self.agent_server.lock() {
             srv.stop();
         }
+    }
+
+    pub fn configure_udp_mirror(&self, cfg: UdpMirrorConfig) -> Result<UdpMirrorStatus, AppError> {
+        self.udp_mirror.configure(cfg)
+    }
+
+    pub fn get_udp_mirror_status(&self) -> Result<UdpMirrorStatus, AppError> {
+        self.udp_mirror.status()
     }
 
     pub fn disconnect(&self) -> Result<(), AppError> {
@@ -746,6 +779,7 @@ impl SessionManager {
         let derived_dirty = self.derived_dirty.clone();
         let hex_cap = self.hex_capture.clone();
         let rec_tap = self.recorder.tap();
+        let mirror_tap = self.udp_mirror.tap();
         let agent_st = self.agent_state.clone();
 
         let (tx_sink, handle) = match config.source_kind.as_str() {
@@ -770,6 +804,7 @@ impl SessionManager {
                             derived_dirty,
                             hex_cap,
                             rec_tap,
+                            mirror_tap,
                             agent_st,
                             on_event,
                         );
@@ -805,6 +840,7 @@ impl SessionManager {
                             derived_dirty,
                             hex_cap,
                             rec_tap,
+                            mirror_tap,
                             agent_st,
                             on_event,
                         );
@@ -843,6 +879,7 @@ impl SessionManager {
                             derived_dirty,
                             hex_cap,
                             rec_tap,
+                            mirror_tap,
                             agent_st,
                             on_event,
                         );
@@ -905,6 +942,7 @@ impl SessionManager {
                             derived_dirty,
                             hex_cap,
                             rec_tap,
+                            mirror_tap,
                             agent_st,
                             on_event,
                         );
@@ -946,6 +984,7 @@ impl SessionManager {
                             derived_dirty,
                             hex_cap,
                             rec_tap,
+                            mirror_tap,
                             agent_st,
                             on_event,
                         );
@@ -990,7 +1029,9 @@ impl SessionManager {
         checksum: ChecksumKind,
     ) -> Result<(), AppError> {
         let bytes = build_tx_bytes(&payload, &mode, &line_ending, checksum)?;
-        self.write_raw_bytes(&bytes)
+        self.write_raw_bytes(&bytes)?;
+        self.recorder.tap().push_tx("manual", &mode, &payload, &bytes);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1013,7 +1054,10 @@ impl SessionManager {
             &line_ending,
             checksum,
         )?;
-        self.write_raw_bytes(&bytes)
+        self.write_raw_bytes(&bytes)?;
+        let preview = format!("{name}={value:.digits$}");
+        self.recorder.tap().push_tx("slider", &mode, &preview, &bytes);
+        Ok(())
     }
 
     pub fn start_periodic_tx(self: &Arc<Self>, spec: PeriodicTxSpec) -> Result<(), AppError> {
@@ -1027,10 +1071,15 @@ impl SessionManager {
         }
         let expected_gen = self.periodic_tx.current_generation();
         self.write_raw_bytes(&bytes)?;
+        self.recorder.tap().push_tx("periodic", &spec.mode, &spec.payload, &bytes);
         let weak = Arc::downgrade(self);
+        let mode_c = spec.mode.clone();
+        let payload_c = spec.payload.clone();
         let sender: PeriodicSendFn = Arc::new(move |data: &[u8]| {
             let mgr = weak.upgrade().ok_or(AppError::NotConnected)?;
-            mgr.write_raw_bytes(data)
+            mgr.write_raw_bytes(data)?;
+            mgr.recorder.tap().push_tx("periodic", &mode_c, &payload_c, data);
+            Ok(())
         });
         self.periodic_tx
             .start(id, bytes, spec.interval_ms, sender, expected_gen);
@@ -1063,7 +1112,10 @@ impl SessionManager {
         let m = mode.unwrap_or_else(|| "text".to_string());
         let le = if m == "text" { "lf" } else { "none" };
         let ck = checksum.unwrap_or(ChecksumKind::None);
-        self.send_payload(p, m, le.to_string(), ck)
+        let bytes = build_tx_bytes(&p, &m, le, ck)?;
+        self.write_raw_bytes(&bytes)?;
+        self.recorder.tap().push_tx("estop", &m, &p, &bytes);
+        Ok(())
     }
 
     pub fn reset_estop(&self) -> Result<(), AppError> {
@@ -1362,6 +1414,7 @@ struct StreamPipeline {
     derived: DerivedEvaluator,
     host_pll: HostTimePll,
     recorder_tap: RecorderTap,
+    mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     timebase_mode: String,
     sample_rate_hz: f32,
@@ -1396,6 +1449,7 @@ impl StreamPipeline {
         config: &ConnectConfig,
         initial_channels: usize,
         recorder_tap: RecorderTap,
+        mirror_tap: UdpMirrorTap,
         agent_state: Arc<AgentSharedState>,
     ) -> Self {
         let mut derived = DerivedEvaluator::new();
@@ -1415,6 +1469,7 @@ impl StreamPipeline {
             derived,
             host_pll: HostTimePll::new(nominal_hz),
             recorder_tap,
+            mirror_tap,
             agent_state,
             timebase_mode: config.timebase_mode.clone(),
             sample_rate_hz: nominal_hz,
@@ -1483,6 +1538,7 @@ impl StreamPipeline {
         on_event: &Arc<dyn TelemetrySink>,
     ) {
         self.bytes_in_window += bytes.len();
+        self.mirror_tap.forward_raw(bytes);
         self.agent_state.push_raw_rx(bytes);
         if hex_capture && !bytes.is_empty() {
             if bytes.len() >= MAX_HEX_FLUSH_BYTES {
@@ -1506,6 +1562,7 @@ impl StreamPipeline {
         }
 
         for line in logs {
+            self.recorder_tap.push_log("INFO", &line);
             self.agent_state.push_log("INFO", &line);
             let _ = on_event.send(TelemetryEvent::Log {
                 level: "INFO".into(),
@@ -1589,6 +1646,9 @@ impl StreamPipeline {
 
             if rec_active {
                 rec_batch.push((t_ms, self.frame_seq, frame[..n].to_vec()));
+            }
+            if self.mirror_tap.is_justfloat_active() {
+                self.mirror_tap.forward_frame(&frame[..n]);
             }
             self.frame_seq = self.frame_seq.wrapping_add(1);
 
@@ -1755,11 +1815,12 @@ fn run_mock_loop(
     derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut plant = MockPlant::new(mode);
-    let mut pipeline = StreamPipeline::new(&config, 6, rec_tap, agent_state);
+    let mut pipeline = StreamPipeline::new(&config, 6, rec_tap, mirror_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1815,10 +1876,11 @@ fn run_udp_loop(
     derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1886,10 +1948,11 @@ fn run_tcp_server_loop(
     derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -1977,10 +2040,11 @@ fn run_tcp_client_loop(
     derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -2038,10 +2102,11 @@ fn run_serial_loop(
     derived_dirty: Arc<AtomicBool>,
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
+    mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
-    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
+    let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
@@ -2297,6 +2362,7 @@ mod tests {
             &cfg,
             1,
             RecorderTap::default(),
+            UdpMirrorTap::default(),
             Arc::new(AgentSharedState::default()),
         );
         let t1 = p.resolve_channel_time_ms(65530.0, 1.0);

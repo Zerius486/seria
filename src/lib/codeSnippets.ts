@@ -149,3 +149,84 @@ export function buildSnippetByLang(
   if (lang === "arduino") return buildArduinoSnippet(protocol);
   return buildPythonSnippet(sourceKind, endpoint, protocol);
 }
+
+export type AnalysisSnippetLang =
+  | "py_ndjson"
+  | "py_f32"
+  | "py_udp"
+  | "matlab"
+  | "mcp";
+
+export function buildAnalysisSnippet(
+  lang: AnalysisSnippetLang,
+  apiPort: number,
+  apiToken: string,
+  udpMirrorPort: number
+): string {
+  const token = apiToken || "<TOKEN_FROM_INSTANCE_JSON>";
+  switch (lang) {
+    case "py_ndjson":
+      return `import json, urllib.request
+
+req = urllib.request.Request(
+    "http://127.0.0.1:${apiPort}/api/v1/stream?format=ndjson",
+    headers={"Authorization": "Bearer ${token}"},
+)
+with urllib.request.urlopen(req) as resp:
+    meta = json.loads(resp.readline())
+    print("Connected:", meta["channels"])
+    for line in resp:
+        batch = json.loads(line)
+        print(batch["firstSeq"], len(batch["tMs"]))`;
+    case "py_f32":
+      return `import json, struct, urllib.request, numpy as np
+
+req = urllib.request.Request(
+    "http://127.0.0.1:${apiPort}/api/v1/stream?format=f32",
+    headers={"Authorization": "Bearer ${token}"},
+)
+with urllib.request.urlopen(req) as resp:
+    meta = json.loads(resp.readline())
+    while True:
+        hdr = resp.read(20)
+        magic, n, ch, seq = struct.unpack("<IIIQ", hdr)
+        assert magic == 0x53455231
+        t_ms = np.frombuffer(resp.read(n * 8), dtype=np.float64)
+        vals = np.frombuffer(resp.read(n * ch * 4), dtype=np.float32).reshape(n, ch)`;
+    case "py_udp":
+      return `import socket, struct
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind(("127.0.0.1", ${udpMirrorPort}))
+TAIL = b"\\x00\\x00\\x80\\x7f"
+while True:
+    data, _ = sock.recvfrom(65535)
+    if data.endswith(TAIL):
+        body = data[:-4]
+        vals = struct.unpack(f"<{len(body)//4}f", body)
+        print(vals)`;
+    case "matlab":
+      return `% MATLAB R2022b+ Local UDP Mirror (JustFloat f32)
+u = udpport("byte", "LocalHost", "127.0.0.1", "LocalPort", ${udpMirrorPort});
+TAIL = uint8([0 0 128 127]);
+while true
+    if u.NumBytesAvailable >= 8
+        raw = read(u, u.NumBytesAvailable, "uint8");
+        if isequal(raw(end-3:end), TAIL)
+            vals = typecast(uint8(raw(1:end-4)), "single");
+            disp(vals);
+        end
+    end
+    pause(0.005);
+end`;
+    case "mcp":
+      return `{
+  "mcpServers": {
+    "seria": {
+      "command": "seria",
+      "args": ["--mcp"]
+    }
+  }
+}`;
+  }
+}

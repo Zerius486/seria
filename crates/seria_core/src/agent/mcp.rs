@@ -1,4 +1,6 @@
-use crate::agent::server::{list_sessions_offline, resolve_bridge_info_path, BridgeDiscoveryInfo};
+use crate::agent::server::{
+    list_sessions_offline, resolve_bridge_info_path, resolve_instances_dir, BridgeDiscoveryInfo,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -125,16 +127,52 @@ where
     Some(response.to_string())
 }
 
+fn load_discovery_candidates() -> Vec<BridgeDiscoveryInfo> {
+    let mut found: Vec<(std::time::SystemTime, BridgeDiscoveryInfo)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(resolve_instances_dir()) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(info) = serde_json::from_str::<BridgeDiscoveryInfo>(&raw) {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    found.push((mtime, info));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut out: Vec<BridgeDiscoveryInfo> = found.into_iter().map(|(_, i)| i).collect();
+    if let Ok(raw) = fs::read_to_string(resolve_bridge_info_path()) {
+        if let Ok(info) = serde_json::from_str::<BridgeDiscoveryInfo>(&raw) {
+            if !out.iter().any(|x| x.port == info.port && x.token == info.token) {
+                out.push(info);
+            }
+        }
+    }
+    out
+}
+
 fn forward_rpc_via_discovery(method: &str, params: &Value) -> Result<Value, String> {
-    let path = resolve_bridge_info_path();
-    let raw = fs::read_to_string(&path).map_err(|_| {
-        format!(
-            "未能找到正在运行的 seria 桌面端 Bridge ({})。请先启动 seria 并在 设置 → Agent 桥接 中开启本地服务。",
-            path.display()
+    let candidates = load_discovery_candidates();
+    let Some(info) = candidates.into_iter().find(|c| {
+        TcpStream::connect_timeout(
+            &format!("127.0.0.1:{}", c.port).parse().unwrap(),
+            Duration::from_millis(200),
         )
-    })?;
-    let info: BridgeDiscoveryInfo = serde_json::from_str(&raw)
-        .map_err(|e| format!("解析 agent_bridge.json 失败: {e}"))?;
+        .is_ok()
+    }) else {
+        let path = resolve_instances_dir();
+        return Err(format!(
+            "未能找到正在运行的 seria 桌面端 External API ({})。请先启动 seria 并在 设置 → External API / MCP 中开启本地服务。",
+            path.display()
+        ));
+    };
 
     let rpc_body = json!({
         "jsonrpc": "2.0",
@@ -214,10 +252,11 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "channels": {
                         "type": "array",
-                        "items": { "type": "integer", "minimum": 0, "maximum": 15 },
+                        "items": { "type": "integer", "minimum": 0, "maximum": 71 },
                         "description": "可选通道索引列表，默认返回全部已检测通道"
                     },
                     "lastMs": { "type": "number", "description": "可选时间窗长度（毫秒），例如 500" },
+                    "sinceSeq": { "type": "integer", "minimum": 0, "description": "可选增量拉取游标（传入上次响应的 nextSeq 实现无漏帧读取）" },
                     "maxFrames": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 500 }
                 },
                 "additionalProperties": false

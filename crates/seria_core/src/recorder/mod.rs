@@ -2,12 +2,12 @@ use crate::analytics::derived::MAX_RAW_CHANNELS;
 use crate::error::AppError;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use mcap::records::{MessageHeader, Metadata};
-use mcap::{MessageStream, Writer};
+use mcap::{Compression, MessageStream, WriteOptions, Writer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{BufWriter, Seek, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -118,32 +118,60 @@ pub struct RecordingSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SessionManifest {
-    schema_version: String,
-    created_utc: String,
-    source: SourceMeta,
-    channels: Vec<ChannelMetaInfo>,
-    quality: CaptureQuality,
-    markers: Vec<RecordMarker>,
-    summary: ManifestSummary,
+pub struct SessionManifest {
+    pub schema_version: String,
+    #[serde(default)]
+    pub status: String,
+    pub created_utc: String,
+    pub source: SourceMeta,
+    pub channels: Vec<ChannelMetaInfo>,
+    pub quality: CaptureQuality,
+    pub markers: Vec<RecordMarker>,
+    pub summary: ManifestSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SourceMeta {
-    source_kind: String,
-    endpoint: String,
-    protocol: String,
-    timebase_mode: String,
-    nominal_rate_hz: f32,
+pub struct SourceMeta {
+    pub source_kind: String,
+    pub endpoint: String,
+    pub protocol: String,
+    pub timebase_mode: String,
+    pub nominal_rate_hz: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ManifestSummary {
-    frames: u64,
-    duration_ms: f64,
-    mcap_file: String,
+pub struct ManifestSummary {
+    pub frames: u64,
+    pub duration_ms: f64,
+    pub mcap_file: String,
+}
+
+pub(crate) fn new_zstd_mcap_writer<W: IoWrite + Seek>(writer: W) -> Result<Writer<W>, AppError> {
+    let opts = WriteOptions::new()
+        .compression(Some(Compression::Zstd))
+        .compression_threads(1);
+    Writer::with_options(writer, opts)
+        .map_err(|e| AppError::Message(format!("MCAP 初始化失败: {e}")))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TxRecordEvent {
+    pub t_ms: f64,
+    pub source: String,
+    pub mode: String,
+    pub payload_preview: String,
+    pub raw_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogRecordEvent {
+    pub t_ms: f64,
+    pub level: String,
+    pub message: String,
 }
 
 enum RecordMsg {
@@ -158,6 +186,18 @@ enum RecordMsg {
         label: String,
         note: String,
     },
+    Tx {
+        elapsed_ms: f64,
+        source: String,
+        mode: String,
+        payload_preview: String,
+        raw_hex: String,
+    },
+    Log {
+        elapsed_ms: f64,
+        level: String,
+        message: String,
+    },
     Stop {
         decoder_dropped: u64,
     },
@@ -166,6 +206,7 @@ enum RecordMsg {
 #[derive(Clone, Default)]
 pub struct RecorderTap {
     active: Arc<AtomicBool>,
+    started_at: Arc<Mutex<Option<Instant>>>,
     tx: Arc<Mutex<Option<Sender<RecordMsg>>>>,
     frames: Arc<AtomicU64>,
     markers: Arc<AtomicU64>,
@@ -228,6 +269,58 @@ impl RecorderTap {
     pub fn decoder_dropped(&self) -> u64 {
         self.decoder_dropped.load(Ordering::Relaxed)
     }
+
+    fn elapsed_ms(&self) -> f64 {
+        self.started_at
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|inst| inst.elapsed().as_secs_f64() * 1000.0))
+            .unwrap_or(0.0)
+    }
+
+    pub fn push_tx(&self, source: &str, mode: &str, payload_preview: &str, raw_bytes: &[u8]) {
+        if !self.is_active() {
+            return;
+        }
+        let elapsed_ms = self.elapsed_ms();
+        let raw_hex = raw_bytes
+            .iter()
+            .take(512)
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(sender) = guard.as_ref() {
+            let _ = sender.try_send(RecordMsg::Tx {
+                elapsed_ms,
+                source: source.to_string(),
+                mode: mode.to_string(),
+                payload_preview: payload_preview.chars().take(256).collect(),
+                raw_hex,
+            });
+        }
+    }
+
+    pub fn push_log(&self, level: &str, message: &str) {
+        if !self.is_active() {
+            return;
+        }
+        let elapsed_ms = self.elapsed_ms();
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(sender) = guard.as_ref() {
+            let _ = sender.try_send(RecordMsg::Log {
+                elapsed_ms,
+                level: level.to_string(),
+                message: message.chars().take(1024).collect(),
+            });
+        }
+    }
 }
 
 struct ActiveRecorder {
@@ -285,6 +378,43 @@ impl RecorderManager {
         self.tap.dropped.store(0, Ordering::SeqCst);
         self.tap.decoder_dropped.store(0, Ordering::SeqCst);
 
+        let started_at = Instant::now();
+        let initial_manifest = SessionManifest {
+            schema_version: "1.0".to_string(),
+            status: "recording".to_string(),
+            created_utc: iso_utc.clone(),
+            source: SourceMeta {
+                source_kind: config.source_kind.clone(),
+                endpoint: config.endpoint.clone(),
+                protocol: config.protocol.clone(),
+                timebase_mode: config.timebase_mode.clone(),
+                nominal_rate_hz: config.nominal_rate_hz,
+            },
+            channels: config.channels.clone(),
+            quality: CaptureQuality {
+                total_frames: 0,
+                decoder_dropped_frames: 0,
+                recorder_dropped_frames: 0,
+                actual_rate_hz: 0.0,
+                dt_mean_ms: 0.0,
+                dt_max_ms: 0.0,
+                dt_jitter_std_ms: 0.0,
+                gap_segments: Vec::new(),
+            },
+            markers: Vec::new(),
+            summary: ManifestSummary {
+                frames: 0,
+                duration_ms: 0.0,
+                mcap_file: "recording.mcap".to_string(),
+            },
+        };
+        if let Ok(raw) = serde_json::to_string_pretty(&initial_manifest) {
+            let _ = fs::write(&meta_path, raw.as_bytes());
+        }
+
+        if let Ok(mut st) = self.tap.started_at.lock() {
+            *st = Some(started_at);
+        }
         if let Ok(mut tx_guard) = self.tap.tx.lock() {
             *tx_guard = Some(tx.clone());
         }
@@ -327,7 +457,7 @@ impl RecorderManager {
         *guard = Some(ActiveRecorder {
             session_dir: session_dir.clone(),
             mcap_path: mcap_path.clone(),
-            started_at: Instant::now(),
+            started_at,
             last_rel_t_us,
             has_frames,
             tx,
@@ -408,6 +538,9 @@ impl RecorderManager {
             .map_err(|_| AppError::Message("Recorder lock poisoned".into()))?;
 
         self.tap.active.store(false, Ordering::SeqCst);
+        if let Ok(mut st) = self.tap.started_at.lock() {
+            *st = None;
+        }
         if let Ok(mut tx_guard) = self.tap.tx.lock() {
             *tx_guard = None;
         }
@@ -542,8 +675,7 @@ fn run_recorder_worker(
     last_rel_t_us: Arc<AtomicU64>,
     has_frames: Arc<AtomicBool>,
 ) -> Result<RecordingSummary, AppError> {
-    let mut writer = Writer::new(BufWriter::new(file))
-        .map_err(|e| AppError::Message(format!("MCAP 初始化失败: {e}")))?;
+    let mut writer = new_zstd_mcap_writer(BufWriter::new(file))?;
 
     let telemetry_schema_json = build_telemetry_schema(&config.channels);
     let telemetry_schema_id = writer
@@ -563,6 +695,16 @@ fn run_recorder_worker(
         )
         .map_err(|e| AppError::Message(format!("写入 Marker schema 失败: {e}")))?;
 
+    let tx_schema_json = r#"{"type":"object","properties":{"t_ms":{"type":"number"},"source":{"type":"string"},"mode":{"type":"string"},"payloadPreview":{"type":"string"},"rawHex":{"type":"string"}},"required":["t_ms","source","mode","payloadPreview","rawHex"]}"#;
+    let tx_schema_id = writer
+        .add_schema("seria.TxEvent", "jsonschema", tx_schema_json.as_bytes())
+        .map_err(|e| AppError::Message(format!("写入 TX schema 失败: {e}")))?;
+
+    let log_schema_json = r#"{"type":"object","properties":{"t_ms":{"type":"number"},"level":{"type":"string"},"message":{"type":"string"}},"required":["t_ms","level","message"]}"#;
+    let log_schema_id = writer
+        .add_schema("seria.LogEvent", "jsonschema", log_schema_json.as_bytes())
+        .map_err(|e| AppError::Message(format!("写入 Log schema 失败: {e}")))?;
+
     let telemetry_ch_id = writer
         .add_channel(telemetry_schema_id, "/seria/telemetry", "json", &BTreeMap::new())
         .map_err(|e| AppError::Message(format!("添加 MCAP 通道失败: {e}")))?;
@@ -571,11 +713,21 @@ fn run_recorder_worker(
         .add_channel(marker_schema_id, "/seria/markers", "json", &BTreeMap::new())
         .map_err(|e| AppError::Message(format!("添加 Marker 通道失败: {e}")))?;
 
+    let tx_ch_id = writer
+        .add_channel(tx_schema_id, "/seria/tx", "json", &BTreeMap::new())
+        .map_err(|e| AppError::Message(format!("添加 TX 通道失败: {e}")))?;
+
+    let log_ch_id = writer
+        .add_channel(log_schema_id, "/seria/logs", "json", &BTreeMap::new())
+        .map_err(|e| AppError::Message(format!("添加 Log 通道失败: {e}")))?;
+
     let alias_keys: Vec<Option<String>> = build_unique_alias_keys(&config.channels);
 
     let mut tracker = CaptureQualityTracker::new(config.nominal_rate_hz);
     let mut markers_list: Vec<RecordMarker> = Vec::new();
     let mut marker_seq = 0u32;
+    let mut tx_seq = 0u32;
+    let mut log_seq = 0u32;
     let mut first_frame_t_ms: Option<f64> = None;
     let mut last_rel_t_ms = 0.0f64;
     let mut last_ns = session_start_unix_ns;
@@ -653,6 +805,70 @@ fn run_recorder_worker(
                 markers_list.push(marker);
                 tap_markers.fetch_add(1, Ordering::Relaxed);
             }
+            RecordMsg::Tx {
+                elapsed_ms,
+                source,
+                mode,
+                payload_preview,
+                raw_hex,
+            } => {
+                let ev_t_ms = if first_frame_t_ms.is_some() {
+                    last_rel_t_ms
+                } else {
+                    elapsed_ms.max(0.0)
+                };
+                let ev = TxRecordEvent {
+                    t_ms: ev_t_ms,
+                    source,
+                    mode,
+                    payload_preview,
+                    raw_hex,
+                };
+                if let Ok(payload) = serde_json::to_string(&ev) {
+                    let log_ns = session_start_unix_ns
+                        .saturating_add((ev_t_ms * 1_000_000.0).round() as u64)
+                        .max(last_ns);
+                    last_ns = log_ns;
+                    tx_seq += 1;
+                    let header = MessageHeader {
+                        channel_id: tx_ch_id,
+                        sequence: tx_seq,
+                        log_time: log_ns,
+                        publish_time: log_ns,
+                    };
+                    let _ = writer.write_to_known_channel(&header, payload.as_bytes());
+                }
+            }
+            RecordMsg::Log {
+                elapsed_ms,
+                level,
+                message,
+            } => {
+                let ev_t_ms = if first_frame_t_ms.is_some() {
+                    last_rel_t_ms
+                } else {
+                    elapsed_ms.max(0.0)
+                };
+                let ev = LogRecordEvent {
+                    t_ms: ev_t_ms,
+                    level,
+                    message,
+                };
+                if let Ok(payload) = serde_json::to_string(&ev) {
+                    let log_ns = session_start_unix_ns
+                        .saturating_add((ev_t_ms * 1_000_000.0).round() as u64)
+                        .max(last_ns);
+                    last_ns = log_ns;
+                    log_seq += 1;
+                    let header = MessageHeader {
+                        channel_id: log_ch_id,
+                        sequence: log_seq,
+                        log_time: log_ns,
+                        publish_time: log_ns,
+                    };
+                    let _ = writer.write_to_known_channel(&header, payload.as_bytes());
+                }
+            }
             RecordMsg::Stop {
                 decoder_dropped: dd,
             } => {
@@ -676,6 +892,7 @@ fn run_recorder_worker(
 
     let manifest = SessionManifest {
         schema_version: "1.0".to_string(),
+        status: "completed".to_string(),
         created_utc: iso_utc,
         source: source_meta,
         channels: config.channels,
@@ -851,7 +1068,9 @@ pub(crate) fn encode_frame_json(
         let val = if v.is_finite() { *v } else { 0.0 };
         let _ = write!(out, r#","ch{i}":{val}"#);
         if let Some(Some(alias)) = alias_keys.get(i) {
-            let _ = write!(out, r#","{alias}":{val}"#);
+            if let Ok(quoted) = serde_json::to_string(alias) {
+                let _ = write!(out, ",{quoted}:{val}");
+            }
         }
     }
     out.push('}');
@@ -874,25 +1093,24 @@ pub fn export_mcap_to_csv(mcap_path: &str, out_path: Option<&Path>) -> Result<St
         .map(|m| m.channels)
         .unwrap_or_default();
 
-    let mut rows: Vec<(f64, Vec<f64>)> = Vec::new();
+    // Pass 1: O(1) memory scan for channel count and first timestamp t0.
     let mut max_ch = 0usize;
-
-    let stream = MessageStream::new(&bytes)
+    let mut first_t_ms: Option<f64> = None;
+    let pass1 = MessageStream::new(&bytes)
         .map_err(|e| AppError::Message(format!("MCAP 解析失败: {e}")))?;
-
-    for msg_res in stream {
+    for msg_res in pass1 {
         let msg = msg_res.map_err(|e| AppError::Message(format!("MCAP 读取记录失败: {e}")))?;
         if msg.channel.topic != "/seria/telemetry" {
             continue;
         }
         if let Ok(val) = serde_json::from_slice::<Value>(&msg.data) {
-            let t_ms = val.get("t_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if first_t_ms.is_none() {
+                first_t_ms = Some(val.get("t_ms").and_then(|v| v.as_f64()).unwrap_or(0.0));
+            }
             if let Some(arr) = val.get("ch").and_then(|v| v.as_array()) {
-                let vals: Vec<f64> = arr.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
-                if vals.len() > max_ch {
-                    max_ch = vals.len();
+                if arr.len() > max_ch {
+                    max_ch = arr.len();
                 }
-                rows.push((t_ms, vals));
             }
         }
     }
@@ -916,7 +1134,6 @@ pub fn export_mcap_to_csv(mcap_path: &str, out_path: Option<&Path>) -> Result<St
     };
 
     let mut out = File::create(&target_path)?;
-    use std::io::Write;
     let mut bw = BufWriter::new(&mut out);
 
     write!(bw, "time_s")?;
@@ -936,14 +1153,29 @@ pub fn export_mcap_to_csv(mcap_path: &str, out_path: Option<&Path>) -> Result<St
     }
     writeln!(bw)?;
 
-    let t0 = rows.first().map(|(t, _)| *t).unwrap_or(0.0);
-    for (t_ms, vals) in rows {
-        write!(bw, "{:.6}", (t_ms - t0) / 1000.0)?;
-        for i in 0..max_ch {
-            let v = vals.get(i).copied().unwrap_or(0.0);
-            write!(bw, ",{v:.6}")?;
+    // Pass 2: stream records straight to CSV with lossless shortest round-trip float formatting.
+    let t0 = first_t_ms.unwrap_or(0.0);
+    let pass2 = MessageStream::new(&bytes)
+        .map_err(|e| AppError::Message(format!("MCAP 解析失败: {e}")))?;
+    for msg_res in pass2 {
+        let msg = msg_res.map_err(|e| AppError::Message(format!("MCAP 读取记录失败: {e}")))?;
+        if msg.channel.topic != "/seria/telemetry" {
+            continue;
         }
-        writeln!(bw)?;
+        if let Ok(val) = serde_json::from_slice::<Value>(&msg.data) {
+            let t_ms = val.get("t_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            write!(bw, "{}", (t_ms - t0) / 1000.0)?;
+            let arr = val.get("ch").and_then(|v| v.as_array());
+            for i in 0..max_ch {
+                let v = arr
+                    .and_then(|a| a.get(i))
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite())
+                    .unwrap_or(0.0);
+                write!(bw, ",{v}")?;
+            }
+            writeln!(bw)?;
+        }
     }
     bw.flush()?;
 
@@ -1329,7 +1561,7 @@ fn sanitize_identifier(input: &str) -> String {
     let mut s: String = input
         .trim()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
         .collect();
     while s.contains("__") {
         s = s.replace("__", "_");
@@ -1558,6 +1790,92 @@ mod tests {
         }
         assert!(first_log_ns.unwrap() > 1_700_000_000_000_000_000);
         assert_eq!(first_t_ms, Some(0.0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn writes_initial_manifest_unicode_aliases_tx_logs_and_streams_lossless_csv() {
+        let tmp = std::env::temp_dir().join(format!(
+            "seria_rec_v1_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mgr = RecorderManager::default();
+        let tap = mgr.tap();
+        let st = mgr
+            .start(RecordStartConfig {
+                output_dir: Some(tmp.to_string_lossy().into_owned()),
+                label: Some("v1".into()),
+                source_kind: "serial".into(),
+                endpoint: "/dev/ttyACM0".into(),
+                protocol: "just_float".into(),
+                timebase_mode: "fixed_rate".into(),
+                nominal_rate_hz: 1000.0,
+                channels: vec![
+                    ChannelMetaInfo {
+                        index: 0,
+                        alias: "目标速度".into(),
+                        unit: "rad/s".into(),
+                    },
+                    ChannelMetaInfo {
+                        index: 1,
+                        alias: "实际速度".into(),
+                        unit: "rad/s".into(),
+                    },
+                ],
+            })
+            .unwrap();
+
+        let meta_path = Path::new(st.session_dir.as_ref().unwrap()).join("meta.json");
+        assert!(meta_path.exists(), "initial meta.json must exist immediately on start");
+        let init_meta: SessionManifest =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        assert_eq!(init_meta.status, "recording");
+
+        tap.push_frame(0.0, 0, vec![1.2345678, -0.9876543]);
+        tap.push_tx("slider", "text", "Kp=2.5", b"Kp=2.5\n");
+        tap.push_log("INFO", "controller armed");
+        thread::sleep(std::time::Duration::from_millis(30));
+
+        let summary = mgr.stop().unwrap();
+        let final_meta: SessionManifest =
+            serde_json::from_str(&fs::read_to_string(&summary.meta_path).unwrap()).unwrap();
+        assert_eq!(final_meta.status, "completed");
+
+        let bytes = fs::read(&summary.mcap_path).unwrap();
+        let mut saw_unicode_key = false;
+        let mut saw_tx = false;
+        let mut saw_log = false;
+        for msg in MessageStream::new(&bytes).unwrap() {
+            let m = msg.unwrap();
+            match m.channel.topic.as_str() {
+                "/seria/telemetry" => {
+                    let v: Value = serde_json::from_slice(&m.data).unwrap();
+                    if v.get("目标速度").is_some() && v.get("实际速度").is_some() {
+                        saw_unicode_key = true;
+                    }
+                }
+                "/seria/tx" => saw_tx = true,
+                "/seria/logs" => saw_log = true,
+                _ => {}
+            }
+        }
+        assert!(saw_unicode_key, "Unicode channel alias must be preserved in MCAP JSON");
+        assert!(saw_tx, "expected /seria/tx event in MCAP");
+        assert!(saw_log, "expected /seria/logs event in MCAP");
+
+        let csv_out = tmp.join("lossless.csv");
+        export_mcap_to_csv(&summary.mcap_path, Some(&csv_out)).unwrap();
+        let csv_text = fs::read_to_string(csv_out).unwrap();
+        let mut lines = csv_text.lines();
+        assert_eq!(lines.next().unwrap(), "time_s,目标速度 (rad/s),实际速度 (rad/s)");
+        let row = lines.next().unwrap();
+        assert!(row.contains("1.2345678"), "expected lossless float formatting, got {row}");
 
         let _ = fs::remove_dir_all(&tmp);
     }

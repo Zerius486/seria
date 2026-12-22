@@ -65,6 +65,8 @@ pub fn run() {
             commands::get_agent_bridge_status,
             commands::sync_agent_workspace,
             commands::resolve_agent_action,
+            commands::configure_udp_mirror,
+            commands::get_udp_mirror_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building seria tauri application");

@@ -41,32 +41,56 @@ pub struct BridgeDiscoveryInfo {
     pub token: String,
     pub pid: u32,
     pub version: String,
+    #[serde(default)]
+    pub started_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub appimage_path: Option<String>,
 }
 
-pub fn resolve_bridge_info_path() -> PathBuf {
+pub fn resolve_bridge_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            if !local_app_data.is_empty() {
+                return PathBuf::from(local_app_data).join("seria");
+            }
+        }
+    }
     if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
         if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("seria").join("agent_bridge.json");
+            return PathBuf::from(xdg).join("seria");
         }
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".cache")
-                .join("seria")
-                .join("agent_bridge.json");
+            return PathBuf::from(home).join(".cache").join("seria");
         }
     }
-    std::env::temp_dir().join("seria_agent_bridge.json")
+    std::env::temp_dir().join("seria")
+}
+
+pub fn resolve_instances_dir() -> PathBuf {
+    resolve_bridge_dir().join("instances")
+}
+
+pub fn resolve_bridge_info_path() -> PathBuf {
+    resolve_bridge_dir().join("agent_bridge.json")
+}
+
+pub fn resolve_instance_info_path(pid: u32) -> PathBuf {
+    resolve_instances_dir().join(format!("{pid}.json"))
 }
 
 #[derive(Default)]
 pub struct AgentBridgeServer {
     running: bool,
     bound_port: u16,
+    port_fallback: bool,
+    token: Option<String>,
     stop_flag: Option<Arc<AtomicBool>>,
     join_handle: Option<JoinHandle<()>>,
     discovery_path: Option<PathBuf>,
+    instance_path: Option<PathBuf>,
 }
 
 impl AgentBridgeServer {
@@ -76,6 +100,21 @@ impl AgentBridgeServer {
 
     pub fn bound_port(&self) -> u16 {
         self.bound_port
+    }
+
+    pub fn port_fallback(&self) -> bool {
+        self.port_fallback
+    }
+
+    pub fn token(&self) -> Option<String> {
+        self.token.clone()
+    }
+
+    pub fn discovery_path(&self) -> Option<String> {
+        self.instance_path
+            .as_ref()
+            .or(self.discovery_path.as_ref())
+            .map(|p| p.to_string_lossy().into_owned())
     }
 
     pub fn stop(&mut self) {
@@ -88,8 +127,13 @@ impl AgentBridgeServer {
         if let Some(p) = self.discovery_path.take() {
             let _ = fs::remove_file(p);
         }
+        if let Some(p) = self.instance_path.take() {
+            let _ = fs::remove_file(p);
+        }
         self.running = false;
         self.bound_port = 0;
+        self.port_fallback = false;
+        self.token = None;
     }
 
     pub fn start(
@@ -103,35 +147,44 @@ impl AgentBridgeServer {
             return Ok(());
         }
 
-        let addr = format!("127.0.0.1:{}", cfg.port);
-        let listener = TcpListener::bind(&addr).map_err(|e| {
-            AppError::Message(format!("Agent Bridge 监听失败 ({addr}): {e}"))
-        })?;
+        let (listener, actual_port) = bind_with_fallback(cfg.port)?;
+        let port_fallback = cfg.port != 0 && actual_port != cfg.port;
         listener.set_nonblocking(true)?;
-        let actual_port = listener.local_addr()?.port();
         let token = generate_random_hex_token();
 
-        let disc_path = discovery_override.unwrap_or_else(resolve_bridge_info_path);
-        if let Some(parent) = disc_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let started_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        let appimage_path = std::env::var("APPIMAGE")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
         let info = BridgeDiscoveryInfo {
             port: actual_port,
             token: token.clone(),
             pid: std::process::id(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at_unix_ms,
+            appimage_path,
         };
         let raw_info = serde_json::to_string_pretty(&info)
             .map_err(|e| AppError::Message(format!("写入 bridge 信息失败: {e}")))?;
-        fs::write(&disc_path, raw_info.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&disc_path, fs::Permissions::from_mode(0o600));
-        }
+
+        let (disc_path, inst_path) = if let Some(custom) = discovery_override {
+            write_private_file(&custom, raw_info.as_bytes())?;
+            (custom, None)
+        } else {
+            let legacy = resolve_bridge_info_path();
+            write_private_file(&legacy, raw_info.as_bytes())?;
+            let inst = resolve_instance_info_path(info.pid);
+            write_private_file(&inst, raw_info.as_bytes())?;
+            (legacy, Some(inst))
+        };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_rx = stop_flag.clone();
+        let tok_srv = token.clone();
 
         let handle = thread::Builder::new()
             .name("seria-agent-rpc".into())
@@ -140,7 +193,7 @@ impl AgentBridgeServer {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let h_clone = host.clone();
-                            let tok_clone = token.clone();
+                            let tok_clone = tok_srv.clone();
                             let stop_req = stop_rx.clone();
                             thread::spawn(move || {
                                 handle_http_client(stream, &tok_clone, h_clone, stop_req);
@@ -157,10 +210,61 @@ impl AgentBridgeServer {
 
         self.running = true;
         self.bound_port = actual_port;
+        self.port_fallback = port_fallback;
+        self.token = Some(token);
         self.stop_flag = Some(stop_flag);
         self.join_handle = Some(handle);
         self.discovery_path = Some(disc_path);
+        self.instance_path = inst_path;
         Ok(())
+    }
+}
+
+fn write_private_file(path: &PathBuf, bytes: &[u8]) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn bind_with_fallback(preferred: u16) -> Result<(TcpListener, u16), AppError> {
+    if preferred == 0 {
+        let l = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| AppError::Message(format!("External API 监听失败: {e}")))?;
+        let p = l.local_addr()?.port();
+        return Ok((l, p));
+    }
+    let mut last_err = None;
+    for offset in 0u16..=16 {
+        let Some(cand) = preferred.checked_add(offset) else {
+            break;
+        };
+        let addr = format!("127.0.0.1:{cand}");
+        match TcpListener::bind(&addr) {
+            Ok(l) => {
+                let actual = l.local_addr()?.port();
+                return Ok((l, actual));
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
+    }
+    match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => {
+            let actual = l.local_addr()?.port();
+            Ok((l, actual))
+        }
+        Err(e) => Err(AppError::Message(format!(
+            "External API 监听失败 (127.0.0.1:{preferred}): {}",
+            last_err.unwrap_or(e)
+        ))),
     }
 }
 
@@ -172,16 +276,7 @@ impl Drop for AgentBridgeServer {
 
 fn generate_random_hex_token() -> String {
     let mut bytes = [0u8; 16];
-    let mut ok = false;
-    #[cfg(unix)]
-    {
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut bytes).is_ok() {
-                ok = true;
-            }
-        }
-    }
-    if !ok {
+    if getrandom::fill(&mut bytes).is_err() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -193,6 +288,42 @@ fn generate_random_hex_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn is_loopback_host(host_header: &str) -> bool {
+    let h = host_header.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return true;
+    }
+    let host_only = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    matches!(host_only, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_loopback_origin(origin_header: &str) -> bool {
+    let o = origin_header.trim().to_ascii_lowercase();
+    if o.is_empty() || o == "null" {
+        return true;
+    }
+    let rest = o
+        .strip_prefix("http://")
+        .or_else(|| o.strip_prefix("https://"))
+        .unwrap_or("");
+    if rest.is_empty() {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    is_loopback_host(authority)
+}
+
+fn check_bearer(auth_header: Option<&str>, expected_token: &str) -> bool {
+    let provided = auth_header
+        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
+        .map(str::trim);
+    provided == Some(expected_token)
+}
+
 fn handle_http_client(
     mut stream: TcpStream,
     expected_token: &str,
@@ -202,7 +333,7 @@ fn handle_http_client(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
 
-    let (method, path, auth_header, body) = match read_http_request(&mut stream) {
+    let req_parsed = match read_http_request(&mut stream) {
         Ok(parsed) => parsed,
         Err(status_msg) => {
             write_http_json(&mut stream, 400, "Bad Request", &json!({ "error": status_msg }));
@@ -210,7 +341,30 @@ fn handle_http_client(
         }
     };
 
-    if method == "GET" && path == "/health" {
+    if let Some(ref h) = req_parsed.host_header {
+        if !is_loopback_host(h) {
+            write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "Loopback Host header required" }),
+            );
+            return;
+        }
+    }
+    if let Some(ref orig) = req_parsed.origin_header {
+        if !is_loopback_origin(orig) {
+            write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({ "error": "Cross-origin browser requests forbidden" }),
+            );
+            return;
+        }
+    }
+
+    if req_parsed.method == "GET" && req_parsed.path == "/health" {
         write_http_json(
             &mut stream,
             200,
@@ -220,7 +374,36 @@ fn handle_http_client(
         return;
     }
 
-    if method != "POST" || path != "/rpc" {
+    if req_parsed.method == "GET" && req_parsed.path == "/api/v1/status" {
+        if !check_bearer(req_parsed.auth_header.as_deref(), expected_token) {
+            write_http_json(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &json!({ "error": "Invalid or missing Bearer token" }),
+            );
+            return;
+        }
+        let rec = host.recording_status().unwrap_or_default();
+        write_http_json(&mut stream, 200, "OK", &host.agent_state().get_status_json(rec));
+        return;
+    }
+
+    if req_parsed.method == "GET" && req_parsed.path == "/api/v1/stream" {
+        if !check_bearer(req_parsed.auth_header.as_deref(), expected_token) {
+            write_http_json(
+                &mut stream,
+                401,
+                "Unauthorized",
+                &json!({ "error": "Invalid or missing Bearer token" }),
+            );
+            return;
+        }
+        handle_stream_client(stream, &req_parsed.query, host, stop_flag);
+        return;
+    }
+
+    if req_parsed.method != "POST" || req_parsed.path != "/rpc" {
         write_http_json(
             &mut stream,
             404,
@@ -230,11 +413,7 @@ fn handle_http_client(
         return;
     }
 
-    let provided = auth_header
-        .as_deref()
-        .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")))
-        .map(str::trim);
-    if provided != Some(expected_token) {
+    if !check_bearer(req_parsed.auth_header.as_deref(), expected_token) {
         write_http_json(
             &mut stream,
             401,
@@ -244,7 +423,7 @@ fn handle_http_client(
         return;
     }
 
-    let req: Value = match serde_json::from_slice(&body) {
+    let req: Value = match serde_json::from_slice(&req_parsed.body) {
         Ok(v) => v,
         Err(e) => {
             write_http_json(
@@ -281,9 +460,160 @@ fn handle_http_client(
     write_http_json(&mut stream, 200, "OK", &resp);
 }
 
-fn read_http_request(
-    stream: &mut TcpStream,
-) -> Result<(String, String, Option<String>, Vec<u8>), String> {
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    query: String,
+    auth_header: Option<String>,
+    host_header: Option<String>,
+    origin_header: Option<String>,
+    body: Vec<u8>,
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn handle_stream_client(
+    mut stream: TcpStream,
+    query: &str,
+    host: Arc<dyn AgentHost>,
+    stop_flag: Arc<AtomicBool>,
+) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true);
+
+    let format = parse_query_param(query, "format")
+        .unwrap_or_else(|| "ndjson".to_string())
+        .to_ascii_lowercase();
+    let is_f32 = format == "f32" || format == "binary";
+
+    let filter_channels: Option<Vec<usize>> = parse_query_param(query, "channels").and_then(|s| {
+        let list: Vec<usize> = s
+            .split(',')
+            .filter_map(|p| p.trim().parse::<usize>().ok())
+            .filter(|&c| c < crate::analytics::derived::TOTAL_STREAM_CHANNELS)
+            .collect();
+        if list.is_empty() {
+            None
+        } else {
+            Some(list)
+        }
+    });
+
+    let content_type = if is_f32 {
+        "application/octet-stream"
+    } else {
+        "application/x-ndjson"
+    };
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        return;
+    }
+
+    let sub = host.agent_state().subscribe_stream();
+    let mut meta = host.agent_state().stream_handshake_meta();
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert(
+            "format".to_string(),
+            Value::String(if is_f32 { "f32".into() } else { "ndjson".into() }),
+        );
+        if let Some(ref sel) = filter_channels {
+            obj.insert("selectedChannels".to_string(), json!(sel));
+        }
+    }
+    let meta_line = format!("{meta}\n");
+    if stream.write_all(meta_line.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let mut frame_buf: Vec<u8> = Vec::with_capacity(4096);
+    while !stop_flag.load(Ordering::Relaxed) {
+        match sub.rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(batch) => {
+                let n_frames = batch.timestamps_ms.len();
+                if n_frames == 0 {
+                    continue;
+                }
+                let selected: Vec<usize> = match filter_channels {
+                    Some(ref list) => list.clone(),
+                    None => (0..batch.channel_count).collect(),
+                };
+                if is_f32 {
+                    // Header: [u32 magic 'SER1'][u32 frames][u32 channels][u64 first_seq]
+                    // Payload: [f64[frames] t_ms][f32[frames*channels] row-major]
+                    let n_ch = selected.len();
+                    frame_buf.clear();
+                    frame_buf.reserve(20 + n_frames * 8 + n_frames * n_ch * 4);
+                    frame_buf.extend_from_slice(&0x5345_5231u32.to_le_bytes());
+                    frame_buf.extend_from_slice(&(n_frames as u32).to_le_bytes());
+                    frame_buf.extend_from_slice(&(n_ch as u32).to_le_bytes());
+                    frame_buf.extend_from_slice(&batch.first_seq.to_le_bytes());
+                    for &t in &batch.timestamps_ms {
+                        frame_buf.extend_from_slice(&t.to_le_bytes());
+                    }
+                    for i in 0..n_frames {
+                        for &c in &selected {
+                            let v = batch
+                                .channels
+                                .get(c)
+                                .and_then(|arr| arr.get(i))
+                                .copied()
+                                .unwrap_or(0.0);
+                            frame_buf.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    if stream.write_all(&frame_buf).is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                } else {
+                    let ch_vecs: Vec<Vec<f32>> = selected
+                        .iter()
+                        .map(|&c| {
+                            (0..n_frames)
+                                .map(|i| {
+                                    batch
+                                        .channels
+                                        .get(c)
+                                        .and_then(|arr| arr.get(i))
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let line = json!({
+                        "type": "batch",
+                        "firstSeq": batch.first_seq,
+                        "channels": selected,
+                        "tMs": batch.timestamps_ms,
+                        "ch": ch_vecs,
+                    })
+                    .to_string();
+                    if stream.write_all(line.as_bytes()).is_err()
+                        || stream.write_all(b"\n").is_err()
+                        || stream.flush().is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<ParsedHttpRequest, String> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
     let mut header_end: Option<usize> = None;
@@ -310,10 +640,16 @@ fn read_http_request(
     let req_line = lines.next().ok_or_else(|| "Missing request line".to_string())?;
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("").to_string();
+    let raw_target = parts.next().unwrap_or("");
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.to_string(), String::new()),
+    };
 
     let mut content_len = 0usize;
     let mut auth_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim().to_ascii_lowercase();
@@ -321,6 +657,10 @@ fn read_http_request(
                 content_len = v.trim().parse::<usize>().unwrap_or(0);
             } else if kl == "authorization" {
                 auth_header = Some(v.trim().to_string());
+            } else if kl == "host" {
+                host_header = Some(v.trim().to_string());
+            } else if kl == "origin" {
+                origin_header = Some(v.trim().to_string());
             }
         }
     }
@@ -346,7 +686,15 @@ fn read_http_request(
     }
     body.truncate(content_len);
 
-    Ok((method, path, auth_header, body))
+    Ok(ParsedHttpRequest {
+        method,
+        path,
+        query,
+        auth_header,
+        host_header,
+        origin_header,
+        body,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -396,11 +744,12 @@ pub fn dispatch_rpc_method(
                         .collect::<Vec<_>>()
                 });
             let last_ms = params.get("lastMs").and_then(|v| v.as_f64());
+            let since_seq = params.get("sinceSeq").and_then(|v| v.as_u64());
             let max_frames = params
                 .get("maxFrames")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(500) as usize;
-            Ok(state.get_raw_window(channels, last_ms, max_frames))
+            Ok(state.get_raw_window(channels, last_ms, since_seq, max_frames))
         }
         "seria_get_raw_hex" => {
             let limit_bytes = params

@@ -4,12 +4,12 @@ use crate::protocol::checksum::ChecksumKind;
 use crate::protocol::tx_template::render_template_preview;
 use crate::recorder::{
     build_telemetry_schema, build_unique_alias_keys, encode_frame_json, escape_csv,
-    resolve_sessions_base_dir, utc_now_parts, ChannelMetaInfo, RecordingStatus,
+    new_zstd_mcap_writer, resolve_sessions_base_dir, utc_now_parts, ChannelMetaInfo,
+    RecordingStatus,
 };
 use crate::UiEventEmitter;
-use crossbeam_channel::{bounded, Sender};
-use mcap::records::MessageHeader;
-use mcap::Writer;
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use mcap::records::{MessageHeader, Metadata};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,8 +17,8 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex, RwLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -78,6 +78,9 @@ pub struct AgentBridgeStatus {
     pub tx_policy: AgentTxPolicy,
     pub estop_locked: bool,
     pub pending_action: Option<PendingAgentActionView>,
+    pub token: Option<String>,
+    pub discovery_path: Option<String>,
+    pub port_fallback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,11 +180,83 @@ pub struct PreparedTx {
     pub reason: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct StreamBatch {
+    pub first_seq: u64,
+    pub channel_count: usize,
+    pub timestamps_ms: Vec<f64>,
+    pub channels: Vec<Vec<f32>>,
+}
+
+const STREAM_SUB_CAP: usize = 128;
+
+#[derive(Default)]
+pub struct StreamHub {
+    subscriber_count: AtomicUsize,
+    next_id: AtomicU64,
+    subs: Mutex<Vec<(u64, Sender<Arc<StreamBatch>>)>>,
+}
+
+impl StreamHub {
+    #[inline]
+    pub fn has_subscribers(&self) -> bool {
+        self.subscriber_count.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn subscribe_arc(self: &Arc<Self>) -> OwnedStreamSubscription {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = bounded::<Arc<StreamBatch>>(STREAM_SUB_CAP);
+        if let Ok(mut g) = self.subs.lock() {
+            g.push((id, tx));
+            self.subscriber_count.store(g.len(), Ordering::Release);
+        }
+        OwnedStreamSubscription {
+            id,
+            rx,
+            hub: Arc::clone(self),
+        }
+    }
+
+    pub fn unsubscribe(&self, id: u64) {
+        if let Ok(mut g) = self.subs.lock() {
+            g.retain(|(sid, _)| *sid != id);
+            self.subscriber_count.store(g.len(), Ordering::Release);
+        }
+    }
+
+    pub fn publish(&self, batch: Arc<StreamBatch>) {
+        if !self.has_subscribers() {
+            return;
+        }
+        if let Ok(mut g) = self.subs.lock() {
+            g.retain(|(_, tx)| match tx.try_send(Arc::clone(&batch)) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => true, // drop only for slow subscriber, keep alive
+                Err(TrySendError::Disconnected(_)) => false,
+            });
+            self.subscriber_count.store(g.len(), Ordering::Release);
+        }
+    }
+}
+
+pub struct OwnedStreamSubscription {
+    id: u64,
+    pub rx: Receiver<Arc<StreamBatch>>,
+    hub: Arc<StreamHub>,
+}
+
+impl Drop for OwnedStreamSubscription {
+    fn drop(&mut self) {
+        self.hub.unsubscribe(self.id);
+    }
+}
+
 struct CaptureRing {
     timestamps: Vec<f64>,
     channels: Vec<Vec<f32>>,
     head: usize,
     count: usize,
+    total_seq: u64,
     detected_channels: usize,
     frame_rate_hz: f32,
     dropped_frames: u64,
@@ -197,6 +272,7 @@ impl Default for CaptureRing {
             channels: Vec::new(),
             head: 0,
             count: 0,
+            total_seq: 0,
             detected_channels: 0,
             frame_rate_hz: 0.0,
             dropped_frames: 0,
@@ -283,6 +359,7 @@ impl CaptureRing {
             if self.count < BACKEND_RING_CAP {
                 self.count += 1;
             }
+            self.total_seq = self.total_seq.saturating_add(1);
         }
     }
 
@@ -355,6 +432,7 @@ struct PendingApproval {
 
 pub struct AgentSharedState {
     ring: RwLock<CaptureRing>,
+    stream_hub: Arc<StreamHub>,
     raw_rx: Mutex<VecDeque<u8>>,
     logs: Mutex<VecDeque<AgentLogEntry>>,
     gate: Mutex<SafetyGate>,
@@ -367,6 +445,7 @@ impl Default for AgentSharedState {
     fn default() -> Self {
         Self {
             ring: RwLock::new(CaptureRing::default()),
+            stream_hub: Arc::new(StreamHub::default()),
             raw_rx: Mutex::new(VecDeque::with_capacity(BACKEND_RAW_HEX_CAP)),
             logs: Mutex::new(VecDeque::with_capacity(BACKEND_LOG_CAP)),
             gate: Mutex::new(SafetyGate::default()),
@@ -378,6 +457,38 @@ impl Default for AgentSharedState {
 }
 
 impl AgentSharedState {
+    pub fn subscribe_stream(&self) -> OwnedStreamSubscription {
+        self.stream_hub.subscribe_arc()
+    }
+
+    pub fn stream_handshake_meta(&self) -> Value {
+        let (conn, det_ch, total_seq) = match self.ring.read() {
+            Ok(r) => (r.connection.clone(), r.detected_channels, r.total_seq),
+            Err(_) => (ConnectionSnapshot::default(), 0, 0),
+        };
+        let ch_count = det_ch.max(1);
+        let channels = self
+            .channel_meta_infos(ch_count)
+            .into_iter()
+            .map(|c| {
+                let label = if c.alias.trim().is_empty() {
+                    format!("CH{}", c.index)
+                } else {
+                    c.alias.trim().to_string()
+                };
+                serde_json::json!({ "index": c.index, "label": label, "unit": c.unit.trim() })
+            })
+            .collect::<Vec<_>>();
+        serde_json::json!({
+            "type": "meta",
+            "protocol": conn.protocol,
+            "sourceKind": conn.source_kind,
+            "sampleRateHz": conn.sample_rate_hz,
+            "channelCount": ch_count,
+            "nextSeq": total_seq,
+            "channels": channels,
+        })
+    }
     pub fn on_connect(&self, conn: ConnectionSnapshot) {
         if let Ok(mut ring) = self.ring.write() {
             ring.clear_samples();
@@ -407,7 +518,8 @@ impl AgentSharedState {
         dropped_frames: u64,
         rx_bytes_per_sec: f32,
     ) {
-        if let Ok(mut ring) = self.ring.write() {
+        let first_seq = if let Ok(mut ring) = self.ring.write() {
+            let seq = ring.total_seq;
             ring.push_batch(
                 timestamps_ms,
                 channels,
@@ -417,6 +529,21 @@ impl AgentSharedState {
                 dropped_frames,
                 rx_bytes_per_sec,
             );
+            Some(seq)
+        } else {
+            None
+        };
+
+        if let Some(seq) = first_seq {
+            if !timestamps_ms.is_empty() && self.stream_hub.has_subscribers() {
+                let batch = Arc::new(StreamBatch {
+                    first_seq: seq,
+                    channel_count: channel_count.clamp(1, BACKEND_MAX_CHANNELS),
+                    timestamps_ms: timestamps_ms.to_vec(),
+                    channels: channels.to_vec(),
+                });
+                self.stream_hub.publish(batch);
+            }
         }
     }
 
@@ -468,24 +595,41 @@ impl AgentSharedState {
             .unwrap_or_default()
     }
 
-    pub fn status(&self, running: bool) -> AgentBridgeStatus {
+    pub fn status_with_runtime(
+        &self,
+        running: bool,
+        bound_port: Option<u16>,
+        token: Option<String>,
+        discovery_path: Option<String>,
+        port_fallback: bool,
+    ) -> AgentBridgeStatus {
         let gate = self.gate.lock();
         match gate {
             Ok(g) => AgentBridgeStatus {
                 running,
-                port: g.config.port,
+                port: bound_port.unwrap_or(g.config.port),
                 tx_policy: g.config.tx_policy,
                 estop_locked: g.estop_locked,
                 pending_action: g.pending.as_ref().map(|p| p.view.clone()),
+                token,
+                discovery_path,
+                port_fallback,
             },
             Err(_) => AgentBridgeStatus {
                 running,
-                port: 17420,
+                port: bound_port.unwrap_or(17420),
                 tx_policy: AgentTxPolicy::Disabled,
                 estop_locked: false,
                 pending_action: None,
+                token,
+                discovery_path,
+                port_fallback,
             },
         }
+    }
+
+    pub fn status(&self, running: bool) -> AgentBridgeStatus {
+        self.status_with_runtime(running, None, None, None, false)
     }
 
     pub fn sync_workspace(&self, payload: WorkspaceSyncPayload) {
@@ -664,6 +808,7 @@ impl AgentSharedState {
         &self,
         channels: Option<Vec<usize>>,
         last_ms: Option<f64>,
+        since_seq: Option<u64>,
         max_frames: usize,
     ) -> Value {
         let cap = max_frames.clamp(1, 2000);
@@ -687,6 +832,8 @@ impl AgentSharedState {
                     "values": [],
                     "returnedFrames": 0,
                     "totalBufferedFrames": 0,
+                    "nextSeq": 0,
+                    "missedFrames": 0,
                     "truncated": false
                 });
             }
@@ -701,7 +848,35 @@ impl AgentSharedState {
             _ => (0..ch_count).collect(),
         };
 
-        let (slots, truncated) = ring.collect_indices(last_ms, Some(cap));
+        let (slots, truncated, next_seq, missed_frames) = if let Some(req_seq) = since_seq {
+            let earliest_seq = ring.total_seq.saturating_sub(ring.count as u64);
+            if req_seq >= ring.total_seq || ring.count == 0 {
+                (Vec::new(), false, ring.total_seq, 0u64)
+            } else {
+                let oldest = (ring.head + BACKEND_RING_CAP - ring.count) % BACKEND_RING_CAP;
+                let (start_logical, missed, base_seq) = if req_seq < earliest_seq {
+                    (0usize, earliest_seq - req_seq, earliest_seq)
+                } else {
+                    ((req_seq - earliest_seq) as usize, 0u64, req_seq)
+                };
+                let avail = ring.count.saturating_sub(start_logical);
+                let take = avail.min(cap);
+                let mut out_slots = Vec::with_capacity(take);
+                for logical in start_logical..(start_logical + take) {
+                    out_slots.push((oldest + logical) % BACKEND_RING_CAP);
+                }
+                (
+                    out_slots,
+                    avail > take,
+                    base_seq.saturating_add(take as u64),
+                    missed,
+                )
+            }
+        } else {
+            let (s, trunc) = ring.collect_indices(last_ms, Some(cap));
+            (s, trunc, ring.total_seq, 0u64)
+        };
+
         let mut timestamps_ms = Vec::with_capacity(slots.len());
         let mut values: Vec<Vec<f32>> = selected
             .iter()
@@ -744,6 +919,8 @@ impl AgentSharedState {
             "values": values,
             "returnedFrames": slots.len(),
             "totalBufferedFrames": ring.count,
+            "nextSeq": next_seq,
+            "missedFrames": missed_frames,
             "truncated": truncated,
         })
     }
@@ -909,17 +1086,22 @@ impl AgentSharedState {
 
             let t0 = rows.first().map(|(t, _)| *t).unwrap_or(0.0);
             for (t_ms, vals) in &rows {
-                write!(bw, "{:.6}", (t_ms - t0) / 1000.0)?;
+                write!(bw, "{}", (t_ms - t0) / 1000.0)?;
                 for v in vals {
-                    write!(bw, ",{v:.6}")?;
+                    let clean = if v.is_finite() { *v } else { 0.0 };
+                    write!(bw, ",{clean}")?;
                 }
                 writeln!(bw)?;
             }
             bw.flush()?;
         } else {
+            let conn = self
+                .ring
+                .read()
+                .map(|r| r.connection.clone())
+                .unwrap_or_default();
             let file = File::create(&full_path)?;
-            let mut writer = Writer::new(BufWriter::new(file))
-                .map_err(|e| AppError::Message(format!("MCAP 初始化失败: {e}")))?;
+            let mut writer = new_zstd_mcap_writer(BufWriter::new(file))?;
             let schema_json = build_telemetry_schema(&ch_infos);
             let schema_id = writer
                 .add_schema("seria.TelemetryFrame", "jsonschema", schema_json.as_bytes())
@@ -929,16 +1111,23 @@ impl AgentSharedState {
                 .map_err(|e| AppError::Message(format!("添加 MCAP 通道失败: {e}")))?;
             let alias_keys = build_unique_alias_keys(&ch_infos);
 
-            let mut last_ns = 0u64;
+            let start_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
+            let t0 = rows.first().map(|(t, _)| *t).unwrap_or(0.0);
+            let mut last_ns = start_ns;
             for (seq_i, (t_ms, vals)) in rows.iter().enumerate() {
-                let clean_t = if t_ms.is_finite() && *t_ms >= 0.0 {
-                    *t_ms
+                let rel_t_ms = if t_ms.is_finite() {
+                    (*t_ms - t0).max(0.0)
                 } else {
                     0.0
                 };
-                let log_ns = ((clean_t * 1_000_000.0).round() as u64).max(last_ns);
+                let log_ns = start_ns
+                    .saturating_add((rel_t_ms * 1_000_000.0).round() as u64)
+                    .max(last_ns);
                 last_ns = log_ns;
-                let payload = encode_frame_json(clean_t, seq_i as u32, vals, &alias_keys);
+                let payload = encode_frame_json(rel_t_ms, seq_i as u32, vals, &alias_keys);
                 let header = MessageHeader {
                     channel_id: ch_id,
                     sequence: seq_i as u32,
@@ -949,6 +1138,35 @@ impl AgentSharedState {
                     .write_to_known_channel(&header, payload.as_bytes())
                     .map_err(|e| AppError::Message(format!("MCAP 写入失败: {e}")))?;
             }
+
+            let mut md_fields = BTreeMap::new();
+            md_fields.insert("schemaVersion".to_string(), "1.0".to_string());
+            md_fields.insert(
+                "source".to_string(),
+                serde_json::json!({
+                    "sourceKind": conn.source_kind,
+                    "endpoint": conn.endpoint,
+                    "protocol": conn.protocol,
+                    "timebaseMode": conn.timebase_mode,
+                    "nominalRateHz": conn.sample_rate_hz,
+                })
+                .to_string(),
+            );
+            md_fields.insert(
+                "channels".to_string(),
+                serde_json::to_string(&ch_infos).unwrap_or_default(),
+            );
+            md_fields.insert(
+                "quality".to_string(),
+                serde_json::json!({ "totalFrames": rows.len(), "snapshot": true }).to_string(),
+            );
+            md_fields.insert("markers".to_string(), "[]".to_string());
+            writer
+                .write_metadata(&Metadata {
+                    name: "seria.session".to_string(),
+                    metadata: md_fields,
+                })
+                .map_err(|e| AppError::Message(format!("写入 MCAP 元数据失败: {e}")))?;
             writer
                 .finish()
                 .map_err(|e| AppError::Message(format!("MCAP 关闭失败: {e}")))?;

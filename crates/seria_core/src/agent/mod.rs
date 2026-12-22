@@ -135,7 +135,7 @@ mod tests {
         let state = AgentSharedState::default();
         seed_connected_state(&state);
 
-        let win = state.get_raw_window(Some(vec![0, 1]), Some(100.0), 50);
+        let win = state.get_raw_window(Some(vec![0, 1]), Some(100.0), None, 50);
         assert_eq!(win["returnedFrames"], 50);
         assert_eq!(win["truncated"], true);
         let ts = win["timestampsMs"].as_array().unwrap();
@@ -397,10 +397,189 @@ mod tests {
             0,
             0.0,
         );
-        let win = state.get_raw_window(Some(vec![0, 63, 71]), None, 10);
+        let win = state.get_raw_window(Some(vec![0, 63, 71]), None, None, 10);
         assert_eq!(win["returnedFrames"], 2);
         assert_eq!(win["values"][0][1], 2.0);
         assert_eq!(win["values"][1][1], 64.5);
         assert_eq!(win["values"][2][1], -8.0);
+    }
+
+    #[test]
+    fn since_seq_window_tracks_next_seq_and_missed_frames() {
+        let state = AgentSharedState::default();
+        state.push_batch(
+            &[0.0, 1.0, 2.0],
+            &[vec![10.0, 20.0, 30.0]],
+            1,
+            ControlMetrics::default(),
+            1000.0,
+            0,
+            0.0,
+        );
+        let first = state.get_raw_window(Some(vec![0]), None, Some(0), 2);
+        assert_eq!(first["returnedFrames"], 2);
+        assert_eq!(first["nextSeq"], 2);
+        assert_eq!(first["missedFrames"], 0);
+        assert_eq!(first["truncated"], true);
+
+        let second = state.get_raw_window(Some(vec![0]), None, Some(2), 10);
+        assert_eq!(second["returnedFrames"], 1);
+        assert_eq!(second["nextSeq"], 3);
+        assert_eq!(second["values"][0][0], 30.0);
+
+        let empty = state.get_raw_window(Some(vec![0]), None, Some(3), 10);
+        assert_eq!(empty["returnedFrames"], 0);
+        assert_eq!(empty["nextSeq"], 3);
+    }
+
+    #[test]
+    fn external_api_dns_rebinding_port_fallback_and_streams() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let host = Arc::new(DummyHost::new());
+        // Occupy a port to exercise automatic fallback
+        let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let blocked_port = blocker.local_addr().unwrap().port();
+
+        let disc = std::env::temp_dir().join(format!(
+            "seria_ext_api_disc_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+
+        let mut srv = AgentBridgeServer::default();
+        srv.start(
+            &AgentBridgeConfig {
+                enabled: true,
+                port: blocked_port,
+                tx_policy: AgentTxPolicy::Disabled,
+                max_step_ratio: 0.25,
+                min_cooldown_ms: 300,
+            },
+            host.clone(),
+            Some(disc.clone()),
+        )
+        .unwrap();
+        assert!(srv.port_fallback());
+        let port = srv.bound_port();
+        assert_ne!(port, blocked_port);
+        let token = srv.token().unwrap();
+
+        // Non-loopback Host must return 403 Forbidden
+        let mut bad = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        bad.write_all(b"GET /health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut bad_resp = String::new();
+        bad.read_to_string(&mut bad_resp).unwrap();
+        assert!(bad_resp.starts_with("HTTP/1.1 403"), "got: {bad_resp}");
+
+        // GET /api/v1/status with Bearer token
+        let mut st_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        st_sock
+            .write_all(
+                format!(
+                    "GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut st_resp = String::new();
+        st_sock.read_to_string(&mut st_resp).unwrap();
+        assert!(st_resp.starts_with("HTTP/1.1 200"), "got: {st_resp}");
+
+        // GET /api/v1/stream?format=f32&channels=0,1
+        let mut f32_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        f32_sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        f32_sock
+            .write_all(
+                format!(
+                    "GET /api/v1/stream?format=f32&channels=0,1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut reader = BufReader::new(f32_sock);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut meta_line = String::new();
+        reader.read_line(&mut meta_line).unwrap();
+        let meta: Value = serde_json::from_str(meta_line.trim()).unwrap();
+        assert_eq!(meta["type"], "meta");
+        assert_eq!(meta["format"], "f32");
+
+        // Publish one batch after handshake
+        host.state.push_batch(
+            &[10.0, 11.0],
+            &[vec![1.5, 2.5], vec![-3.0, -4.0]],
+            2,
+            ControlMetrics::default(),
+            1000.0,
+            0,
+            0.0,
+        );
+
+        let mut hdr = [0u8; 20];
+        reader.read_exact(&mut hdr).unwrap();
+        assert_eq!(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]), 0x5345_5231);
+        assert_eq!(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]), 2);
+        assert_eq!(u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]), 2);
+        let mut payload = vec![0u8; 2 * 8 + 2 * 2 * 4];
+        reader.read_exact(&mut payload).unwrap();
+        let val0 = f32::from_le_bytes([payload[16], payload[17], payload[18], payload[19]]);
+        let val1 = f32::from_le_bytes([payload[20], payload[21], payload[22], payload[23]]);
+        assert!((val0 - 1.5).abs() < 1e-6);
+        assert!((val1 + 3.0).abs() < 1e-6);
+        drop(reader);
+
+        // GET /api/v1/stream?format=ndjson
+        let mut nd_sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        nd_sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        nd_sock
+            .write_all(
+                format!(
+                    "GET /api/v1/stream?format=ndjson&channels=0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut nd_reader = BufReader::new(nd_sock);
+        loop {
+            line.clear();
+            nd_reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut nd_meta = String::new();
+        nd_reader.read_line(&mut nd_meta).unwrap();
+        host.state.push_batch(
+            &[12.0],
+            &[vec![42.0]],
+            1,
+            ControlMetrics::default(),
+            1000.0,
+            0,
+            0.0,
+        );
+        let mut nd_batch = String::new();
+        nd_reader.read_line(&mut nd_batch).unwrap();
+        let bval: Value = serde_json::from_str(nd_batch.trim()).unwrap();
+        assert_eq!(bval["type"], "batch");
+        assert_eq!(bval["ch"][0][0], 42.0);
+        drop(nd_reader);
+
+        srv.stop();
+        drop(blocker);
+        let _ = std::fs::remove_file(disc);
     }
 }

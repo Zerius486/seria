@@ -385,6 +385,26 @@ export interface AgentBridgeStatus {
   txPolicy: AgentTxPolicy;
   estopLocked: boolean;
   pendingAction: PendingAgentAction | null;
+  token?: string | null;
+  discoveryPath?: string | null;
+  portFallback?: boolean;
+}
+
+export type UdpMirrorMode = "raw" | "just_float";
+
+export interface UdpMirrorConfig {
+  enabled: boolean;
+  targetPort: number;
+  mode: UdpMirrorMode;
+}
+
+export interface UdpMirrorStatus {
+  enabled: boolean;
+  running: boolean;
+  targetPort: number;
+  mode: UdpMirrorMode;
+  forwardedPackets: number;
+  droppedPackets: number;
 }
 
 export interface PeriodicTxSpec {

@@ -395,7 +395,7 @@ function loadWorkspace(): Partial<PersistedWorkspace> {
 function saveWorkspace(state: AppState) {
   try {
     const snapshot: PersistedWorkspace = {
-      version: "1.3.0",
+      version: __APP_VERSION__,
       locale: state.locale,
       theme: state.theme,
       sourceKind: state.sourceKind,
@@ -806,7 +806,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       id: logCounter++,
       ts: formatNow(),
       level: "INFO",
-      message: "seria v1.2.0 ready · Ctrl+K for command palette",
+      message: `seria v${__APP_VERSION__} ready · Ctrl+K for command palette`,
     },
   ],
 
@@ -2108,7 +2108,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
     return JSON.stringify(
       {
-        version: "1.3.0",
+        version: __APP_VERSION__,
         locale: s.locale,
         theme: s.theme,
         sourceKind: s.sourceKind,

@@ -1,0 +1,39 @@
+# seria — Linux udev rules for non-root USB-UART / USB-CDC serial access
+#
+# Uses TAG+="uaccess" (systemd-logind) so the active desktop user gains
+# read/write access without hardcoding distro-specific groups (dialout/uucp).
+#
+# Install:
+#   sudo install -Dm644 packaging/linux/99-seria-udev.rules /etc/udev/rules.d/99-seria-udev.rules
+#   sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty
+
+# STMicroelectronics (ST-Link VCP, STM32 USB-CDC)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", TAG+="uaccess"
+
+# WCH (CH340, CH341, CH343, CH9102)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", TAG+="uaccess"
+
+# Silicon Labs (CP2102, CP2104, CP2105, CP2108)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", TAG+="uaccess"
+
+# FTDI (FT232R, FT232H, FT2232H, FT4232H)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", TAG+="uaccess"
+
+# Espressif (ESP32-S2/S3/C3/C6/H2 native USB-Serial/JTAG)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", TAG+="uaccess"
+
+# Raspberry Pi (RP2040/RP2350 Pico CDC, Debugprobe)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2e8a", TAG+="uaccess"
+
+# ARM mbed / CMSIS-DAP / DAPLink
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0d28", TAG+="uaccess"
+
+# Arduino (official and Genuino VIDs)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2341", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2a03", TAG+="uaccess"
+
+# Prolific (PL2303)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="067b", TAG+="uaccess"
+
+# Microchip (MCP2221, MCP2200, PIC/SAM CDC)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="04d8", TAG+="uaccess"

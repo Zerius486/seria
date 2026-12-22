@@ -1,34 +1,54 @@
 # seria
 
-面向控制系统、电机驱动、陀螺仪 IMU、云台与底盘调试的高性能跨平台串口与网络遥测工作台（Tauri v2 + Rust + React + uPlot），主要支持 **Windows 11** 与 **Linux**。
+面向控制系统、电机驱动、陀螺仪 IMU、云台与底盘调试的高性能跨平台串口与网络遥测工作台（Tauri v2 + Rust + React 19 + uPlot），主要支持 **Windows 11** 与 **Linux**。
 
-## 界面预览
+`seria` 专注于**高速采集、实时可视化、调参下发、无损录制与开放数据分发**，不绑定特定分析框架；任何外部工作站（Python / NumPy / MATLAB / PlotJuggler / Foxglove Studio / 自研分析后端 / AI Agent）均可通过标准接口零锁定接入。
 
-![seria 主工作台：双示波器、实时控制指标、ANSI 终端与后台无损录制](docs/screenshots/workbench-light.png)
+## 界面预览（Light Theme）
 
-| 频谱分析与 3D 姿态（`UDP` 监听） | 滑块调参与二进制指令（`COM4`） |
-| --- | --- |
-| ![实时 FFT 频谱与 3D 姿态指示](docs/screenshots/analysis-light.png) | ![自定义 Text/HEX 滑块与串口终端](docs/screenshots/controls-light.png) |
+![seria 主工作台：双示波器、多标签页、实时控制指标、ANSI 终端与后台无损录制](docs/screenshots/workbench-light.png)
+
+| XY 相平面与数值仪表盘（FOC 矢量电流与 16-bit 状态灯） | 频谱分析与 3D 姿态（`UDP` 监听） | 滑块调参与二进制指令（`COM4`） |
+| --- | --- | --- |
+| ![XY 相平面轨迹、数值火花线卡片与 16-bit 状态位域灯](docs/screenshots/xy-gauge-light.png) | ![实时 FFT 频谱与 3D 姿态指示](docs/screenshots/analysis-light.png) | ![自定义 Text/HEX 滑块与串口终端](docs/screenshots/controls-light.png) |
 
 ## 核心特性
 
-- **多数据源接入**：硬件串口（`USB-CDC / TTL / RS485`）、`UDP 监听`、`TCP 服务端`、`TCP 客户端` 以及内置 1kHz 仿真源（`MOCK://demo-6ch-1khz`、`MOCK://imu-6ch-1khz`）。
-- **多协议流式解析（Rust 侧）**：
+- **多数据源接入**：硬件串口（`USB-CDC / TTL / RS485`）、`UDP 监听`、`TCP 服务端`、`TCP 客户端` 以及内置 1 kHz 仿真源（`MOCK://demo-6ch-1khz`、`MOCK://imu-6ch-1khz`）。
+- **多协议流式解析（Rust `seria_core`）**：
   - `JustFloat`：VOFA+ 小端 `f32` 二进制流（尾帧 `00 00 80 7F`）
-  - `FireWater`：逗号 / 空格 / Tab 分隔文本行（支持 `prefix: v0, v1`）
-  - `Regex KV`：自定义正则严格提取任意日志文本中的数值
+  - `FireWater`：逗号 / 空格 / Tab 分隔文本行（支持 `prefix: v0, v1` 与 CSV 表头自动提取通道名）
+  - `Regex KV`：自定义正则严格提取任意日志文本中的数值，并自动同步命名通道
   - `Custom Struct`：自定义帧头 + `u8/i8/u16/i16/u32/i32/f32`（LE/BE）+ 缩放系数 + `SUM8/XOR8/CRC8/CRC16-Modbus/CRC16-CCITT/CRC32`
   - `RawData`：纯文本 / HEX 终端模式（不做波形解析）
-- **24 列细粒度吸附画布**：全控件可选（示波器、实时指标、FFT 频谱、3D 姿态、指令与滑块发送台、Text/HEX 终端），支持深浅色主题、拖拽移动、缩放吸附与 `.seria.json` 工程导入导出。
-- **125Hz 高刷与零抖动示波器**：262,144 点环形缓冲 + 保序 Min-Max 包络抽样、固定相对时间窗口（`1s / 2s / 5s / 10s / 30s`）与连续滚轮 X 轴缩放（`0.05s–240s`）、左键拖拽历史回溯、`Shift+滚轮` / 左侧 Y 轴缩放、单窗口 **画面冻结（Viewport Freeze）** 与「回到实时」、**叠加 / 分栏（Stacked Lanes）**、**Y1 / Y2 双轴**、`Auto Y / Lock Y`、全样本边沿触发、多通道 `A/B` 双游标测量（`Δt / Hz / Δy / RMS / Vpp`）、`Alt+点击` 单通道独奏与虚拟派生通道（`A-B`、`d/dt`、三轴模长）。
-- **参数滑块与指令发送台**：支持 Text 与类型化二进制 HEX 模板（如 `AA 55 01 {{val:f32_le}}` + 自动 `CRC` 校验）、拖拽实时发包（30Hz 节流）或松手发送、点击数值直接输入与 `−/+` 微调步进、2D 摇杆以及后端托管定时循环发包。
-- **后台无损流式录制（`.mcap` + 完整 `.csv`）**：不阻塞高速采集线程，自动记录到 `~/SeriaSessions/`（`recording.mcap` + `meta.json`），支持录制中快捷键打标（`Tag`）、丢帧与采样抖动统计，并支持一键导出完整无损 `.csv`。
-- **完整硬件串口配置与热插拔重连**：支持自定义任意波特率、数据位（`7/8`）、校验位（`None/Even/Odd`）、停止位（`1/2`）与流控（`RTS/CTS` / `XON/XOFF`），基于 `(VID, PID, SN)` 自动重连跳变端口，按端口记忆 `DTR / RTS` 电平与一键 `E-STOP` 联动急停（同时中止定时循环发包）。
-- **通道可选物理单位、FFT、3D 姿态与控制统计**：支持 `CH0..CH15` 可选别名与物理单位、单键重置 `RMSE / MAE / Max |e| / IAE / ITAE / %OS / tr / ts / ess` 与快照对比、实时 FFT 频谱峰值标注、3D 姿态指示（欧拉角/四元数 + 一键 **置零 Tare**）以及支持智能滚底与导出的 Text/ANSI/HEX 终端。
+- **72 通道与自动命名**：支持最多 **64 路原始通道 + 8 路虚拟派生通道**（`A-B`、`d/dt`、三轴模长）懒分配；支持从 `Custom Struct`、`FireWater` 表头及 `Regex KV` 捕获组自动更新通道名称与可选物理单位。
+- **多标签工作区与 24 列自由画布**：支持多工作区标签页（`TabBar`）与多实例控件（多示波器、多 XY 相平面、多数值仪表盘），提供实时指标、FFT 频谱、3D 姿态、指令与滑块发送台、Text/ANSI/HEX 终端；支持深浅色主题、中英双语（`zh-CN` / `en-US`）与 `.seria.json` 安全导入导出。
+- **125 Hz 高刷示波器与专业控件**：
+  - **示波器**：262,144 点环形缓冲 + 保序 Min-Max 包络抽样、滚轮 X 轴缩放（`0.05s–240s`）、左键拖拽历史回溯与局部冻结、`Shift+滚轮` Y 轴缩放、叠加 / 分栏（Stacked Lanes）、`Y1/Y2` 双轴、边沿触发、多通道 `A/B` 双游标（`Δt / Hz / Δy / RMS / Vpp`）与 `Alt+点击` 独奏。
+  - **XY 相平面**：实时轨迹余辉渐变、1:1 等比锁定、量程锁定与极坐标读数（适合 FOC $I_\alpha\text{-}I_\beta$、LiDAR 与双自由度轨迹）。
+  - **数值仪表盘与状态灯**：可配置高/低告警与危险阈值、实时火花线（Sparkline）及 16-bit 位域状态 LED 指示灯。
+  - **离线回放**：支持拖拽或通过系统原生对话框打开 `.mcap` / `.csv` 会话进行倍速回放与时间轴定位。
+- **参数滑块与安全联锁**：支持 Text 与类型化二进制 HEX 模板（如 `AA 55 01 {{val:f32_le}}` + 自动 `CRC` 校验）、拖拽实时发包（30 Hz 节流）或松手发送、2D 摇杆及后端托管定时循环；一键 `E-STOP` 原子中止全部定时发送并锁定白名单控制。
+- **后台无损录制（Session v1）**：单线程 Zstd `.mcap` + `meta.json`（含 `/seria/telemetry`、`/seria/markers`、`/seria/tx`、`/seria/logs`），录制开始即写入清单、结束更新完成状态，并支持两遍式 $\mathcal{O}(1)$ 内存无损导出 `.csv`。
+- **完整硬件串口控制与热插拔重连**：任意波特率、`7/8` 数据位、`None/Even/Odd` 校验、`1/2` 停止位、`RTS/CTS` 或 `XON/XOFF` 流控、基于 `(VID, PID, SN)` 自动重连与按端口记忆 `DTR/RTS` 电平。
 
-## 快速接入（Python UDP / TCP 示例）
+## 外部数据分析接口（Zero Lock-in）
 
-将左上角数据源切换为 `UDP 监听`（默认 `127.0.0.1:9000`）并点击 **监听**，外部软件可直接推流：
+详见 [docs/DATA_INTERFACE.md](docs/DATA_INTERFACE.md)，`seria` 提供三类标准出口：
+
+1. **离线会话归档（Session v1）**：`~/SeriaSessions/<timestamp>_<label>/` 下的 `meta.json` + `recording.mcap` + 无损流式 `.csv`，可直接导入 Foxglove Studio、PlotJuggler、Python `mcap` 与 MATLAB。
+2. **本机 UDP 镜像（Local UDP Mirror）**：旁路非阻塞转发到 `127.0.0.1:<port>`（默认 `19000`），支持 `just_float`（`f32[]` LE + `00 00 80 7F`）与 `raw` 模式。
+3. **本机外部 API、实时流与 MCP**：回环 `127.0.0.1:17420`（自动端口顺延 + CSPRNG Bearer Token + `Host`/`Origin` DNS-Rebinding 防护 + 多实例发现文件）：
+   - `GET /api/v1/status`
+   - `GET /api/v1/stream?format=ndjson|f32&channels=...`（`f32` 模式采用 `SER1` 小端二进制块头）
+   - `POST /rpc`（含 `sinceSeq` 无缝增量拉取 `seria_get_raw_window` 及白名单受控下发）
+   - 单二进制 MCP stdio 入口：`seria --mcp`
+
+设置弹窗内内置可一键复制的 Python（NDJSON / NumPy `f32` / UDP Mirror）、MATLAB 与 MCP 配置片段；顶部连接状态胶囊也提供 Python / STM32 C / Arduino 上行发送示例。
+
+## 快速接入（Python UDP 上行推流示例）
+
+将左上角数据源切换为 `UDP 监听`（默认 `127.0.0.1:9000`）并点击 **监听**，外部软件即可直接推流：
 
 ```python
 import math, socket, struct, time
@@ -53,46 +73,33 @@ while True:
 - 示波器左键拖拽：回溯历史波形并进入局部冻结；双击画布或点击「回到实时」恢复实时窗口
 - `Alt+点击` 图例通道：单通道独奏显示
 
-## Agent / MCP 实时调试接入
-
-`seria` 内置轻量级本机回环 Bridge（`127.0.0.1:17420` + 随机 Bearer Token）与单二进制 MCP stdio 入口（`seria --mcp`），使外部 AI Agent 无需抢占硬件串口即可协同调试：
-
-```json
-{
-  "mcpServers": {
-    "seria": {
-      "command": "seria",
-      "args": ["--mcp"]
-    }
-  }
-}
-```
-
-- **采集与原始观测工具**：`seria_get_status`、`seria_get_logs`、`seria_get_raw_window`（未降采样原始采样窗口）、`seria_get_raw_hex`（原始 RX 字节流）、`seria_dump_snapshot`（导出 `.csv`/`.mcap`/`.bin` 供 Python/分析应用全量处理）、`seria_list_sessions`（支持离线扫描 `~/SeriaSessions`）、`seria_record_capture`（支持 `start` / `stop` / `marker` / `capture_for`）。
-- **白名单受控下发**：`seria_set_slider` / `seria_run_command` 仅允许调用用户在工作台配置的白名单滑块与快捷指令，默认只读禁止发送，支持「人工弹窗确认」与单步比例/冷却护栏，触发 `E-STOP` 立即熔断上锁。
-
 ## 开发与打包
 
-### Linux（openSUSE Tumbleweed 示例）
+完整环境依赖与校验说明见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+### Linux（免 root 访问串口推荐安装 udev 规则）
 
 ```bash
-sudo zypper install webkitgtk3-devel gtk3-devel libsoup-devel libopenssl-devel librsvg-devel libayatana-appindicator3-devel systemd-devel
-sudo usermod -aG dialout $USER  # 访问物理串口需重新登录生效
+sudo install -Dm644 packaging/linux/99-seria-udev.rules /etc/udev/rules.d/99-seria-udev.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=tty
 
-pnpm install
-pnpm tauri:dev                  # Wayland 异常可用 pnpm tauri:dev:wayland
+pnpm install --frozen-lockfile
+pnpm tauri:dev                  # Wayland + NVIDIA 异常可用 pnpm tauri:dev:wayland
+pnpm tauri build
+# openSUSE / Fedora RPM（无维护者 GPG 私钥时附加 --unsigned）
+./scripts/release-rpm.sh --unsigned
+```
+
+### Windows 11
+
+安装 Visual Studio Build Tools（C++ 桌面开发）、WebView2 Runtime、Rust (`msvc`) 与 Node.js / `pnpm` 后：
+
+```bash
+pnpm install --frozen-lockfile
 pnpm tauri build
 ```
 
-### Windows
+## 许可证与致谢
 
-安装 Rust 工具链、WebView2 与 Visual Studio Build Tools 后：
-
-```bash
-pnpm install
-pnpm tauri build
-```
-
-## 许可证
-
-本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可协议（`LicenseRef-MITNC-1.0`）。
+- 本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可协议（`LicenseRef-MITNC-1.0`）。
+- 第三方依赖与内置字体许可证清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

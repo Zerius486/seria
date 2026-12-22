@@ -9,7 +9,49 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify version manifests match tag
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(node -p "require('./package.json').version")"
+          TAURI_VER="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          APP_CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"])')"
+          CORE_CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("crates/seria_core/Cargo.toml", "rb"))["package"]["version"])')"
+          echo "Tag: $TAG_VER | package.json: $PKG_VER | tauri.conf.json: $TAURI_VER | seria Cargo.toml: $APP_CARGO_VER | seria_core Cargo.toml: $CORE_CARGO_VER"
+          for v in "$PKG_VER" "$TAURI_VER" "$APP_CARGO_VER" "$CORE_CARGO_VER"; do
+            if [[ "$v" != "$TAG_VER" ]]; then
+              echo "::error::Version mismatch: expected $TAG_VER, got $v"
+              exit 1
+            fi
+          done
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck frontend
+        run: pnpm run typecheck
+
+      - name: Test headless core
+        run: cargo test -p seria_core
+
   publish-tauri:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -60,3 +102,39 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Generate and upload Linux checksums and udev rules
+        if: matrix.platform == 'ubuntu-24.04'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ -d "target/release/bundle" ]]; then
+            BUNDLE_DIR="target/release/bundle"
+          else
+            BUNDLE_DIR="src-tauri/target/release/bundle"
+          fi
+          rm -f SHA256SUMS-linux.txt
+          find "$BUNDLE_DIR" -type f \( -name "*.deb" -o -name "*.AppImage" -o -name "*.rpm" \) | sort | while read -r f; do
+            sha256sum "$f" | sed "s|$BUNDLE_DIR/.*/||" >> SHA256SUMS-linux.txt
+          done
+          test -s SHA256SUMS-linux.txt
+          cat SHA256SUMS-linux.txt
+          gh release upload "${{ github.ref_name }}" SHA256SUMS-linux.txt packaging/linux/99-seria-udev.rules --clobber
+
+      - name: Generate and upload Windows checksums
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $bundleDir = if (Test-Path "target/release/bundle") { "target/release/bundle" } else { "src-tauri/target/release/bundle" }
+          $files = Get-ChildItem -Path $bundleDir -Recurse -File | Where-Object { $_.Extension -in ".exe", ".msi" } | Sort-Object Name
+          if ($files.Count -eq 0) { throw "No Windows installer bundles found in $bundleDir" }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($f.Name)"
+          }
+          $lines | Set-Content -Path "SHA256SUMS-windows.txt" -Encoding utf8NoBOM
+          Get-Content "SHA256SUMS-windows.txt"
+          gh release upload "${{ github.ref_name }}" SHA256SUMS-windows.txt --clobber

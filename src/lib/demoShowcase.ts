@@ -8,7 +8,7 @@ import type {
   QuickCommandDef,
 } from "../types/telemetry";
 
-export type ShowcaseScene = "workbench" | "analysis" | "controls";
+export type ShowcaseScene = "workbench" | "xy_gauge" | "analysis" | "controls";
 
 const SAMPLE_COUNT = 12000;
 const SAMPLE_RATE_HZ = 1000;
@@ -218,6 +218,52 @@ function buildImuDataset(): {
       peakFreqHz,
       peakDb,
     },
+  };
+}
+
+function buildFocDataset(): {
+  timestampsMs: number[];
+  channels: number[][];
+} {
+  const rng = makeRng(31415926);
+  const timestampsMs = new Array<number>(SAMPLE_COUNT);
+  const iAlpha: number[] = new Array(SAMPLE_COUNT);
+  const iBeta: number[] = new Array(SAMPLE_COUNT);
+  const busV: number[] = new Array(SAMPLE_COUNT);
+  const mcuTemp: number[] = new Array(SAMPLE_COUNT);
+  const speedRpm: number[] = new Array(SAMPLE_COUNT);
+  const statusBits: number[] = new Array(SAMPLE_COUNT);
+
+  // Realistic FOC vector current orbit (smoothly ramping amplitude + slight 5th harmonic)
+  // Bitfield: b0=EN, b1=FOC_LOCK, b2=DRV_OK, b3=ENC_OK, b4=BUS_OK, b6=CAN_OK, b8=TEMP_WARN (active at end)
+  const steadyBits = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 6) | (1 << 8);
+
+  for (let i = 0; i < SAMPLE_COUNT; i++) {
+    const t = i / SAMPLE_RATE_HZ;
+    timestampsMs[i] = i;
+
+    const omega = 2 * Math.PI * 1.15;
+    const amp = 4.2 + 0.65 * Math.sin(2 * Math.PI * 0.18 * t);
+    const theta = omega * t;
+    const h5 = 0.16 * Math.sin(5 * theta);
+
+    const ia = (amp + h5) * Math.cos(theta) + rng() * 0.09;
+    const ib = (amp + h5) * Math.sin(theta) + rng() * 0.09;
+    const bus = 24.1 - 0.14 * Math.hypot(ia, ib) + Math.sin(t * 4.2) * 0.06 + rng() * 0.04;
+    const temp = 56.4 + 4.8 * (t / ((SAMPLE_COUNT - 1) / SAMPLE_RATE_HZ)) + Math.sin(t * 0.7) * 0.4 + rng() * 0.06;
+    const rpm = 2380 + 140 * Math.sin(2 * Math.PI * 0.25 * t) + rng() * 6.0;
+
+    iAlpha[i] = ia;
+    iBeta[i] = ib;
+    busV[i] = bus;
+    mcuTemp[i] = temp;
+    speedRpm[i] = rpm;
+    statusBits[i] = steadyBits;
+  }
+
+  return {
+    timestampsMs,
+    channels: [iAlpha, iBeta, busV, mcuTemp, speedRpm, statusBits],
   };
 }
 
@@ -442,7 +488,12 @@ const SHOWCASE_COMMANDS: QuickCommandDef[] = [
 export function getShowcaseScene(): ShowcaseScene | null {
   if (typeof window === "undefined") return null;
   const param = new URLSearchParams(window.location.search).get("showcase");
-  if (param === "workbench" || param === "analysis" || param === "controls") {
+  if (
+    param === "workbench" ||
+    param === "xy_gauge" ||
+    param === "analysis" ||
+    param === "controls"
+  ) {
     return param;
   }
   return null;
@@ -464,12 +515,18 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
   if (scene === "workbench") {
     const pid = buildPidDataset();
     const wbLayout = PRESET_LAYOUTS.standard.map((x) => ({ ...x }));
+    const xyLayout = PRESET_LAYOUTS.xy_gauge.map((x) => ({ ...x }));
+    const anaLayout = PRESET_LAYOUTS.analysis.map((x) => ({ ...x }));
     document.documentElement.dataset.theme = theme;
     useAppStore.setState({
       theme,
       activePreset: "standard",
       layout: wbLayout,
-      tabs: [{ id: "tab_main", title: "主工作台", preset: "standard", layout: wbLayout }],
+      tabs: [
+        { id: "tab_main", title: "主工作台", preset: "standard", layout: wbLayout },
+        { id: "tab_xy", title: "XY 仪表", preset: "xy_gauge", layout: xyLayout },
+        { id: "tab_ana", title: "频谱姿态", preset: "analysis", layout: anaLayout },
+      ],
       activeTabId: "tab_main",
       replay: { active: false, dataset: null, playing: false, speed: 1, cursorMs: 0, durationMs: 0 },
       connected: true,
@@ -545,9 +602,140 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
     });
     telemetryBus.pushBatch(pid.timestampsMs, pid.channels, 6);
     tailSample = pid.channels.map((c) => c[SAMPLE_COUNT - 1]);
+  } else if (scene === "xy_gauge") {
+    const foc = buildFocDataset();
+    const wbLayout = PRESET_LAYOUTS.standard.map((x) => ({ ...x }));
+    const xyLayout = PRESET_LAYOUTS.xy_gauge.map((x) => ({ ...x }));
+    const anaLayout = PRESET_LAYOUTS.analysis.map((x) => ({ ...x }));
+    const currentWidgets = useAppStore.getState().widgets;
+    document.documentElement.dataset.theme = theme;
+    useAppStore.setState({
+      theme,
+      activePreset: "xy_gauge",
+      layout: xyLayout,
+      tabs: [
+        { id: "tab_main", title: "主工作台", preset: "standard", layout: wbLayout },
+        { id: "tab_xy", title: "XY 仪表", preset: "xy_gauge", layout: xyLayout },
+        { id: "tab_ana", title: "频谱姿态", preset: "analysis", layout: anaLayout },
+      ],
+      activeTabId: "tab_xy",
+      widgets: {
+        ...currentWidgets,
+        scope_1: {
+          ...currentWidgets.scope_1,
+          id: "scope_1",
+          kind: "scope",
+          scopeChannels: [0, 1],
+        },
+        xy_1: {
+          id: "xy_1",
+          kind: "xy_plot",
+          xyConfig: {
+            xCh: 0,
+            yCh: 1,
+            trailPoints: 1500,
+            equalAspect: true,
+            showFade: true,
+            lockRange: false,
+          },
+        },
+        gauge_1: {
+          id: "gauge_1",
+          kind: "stat_gauge",
+          gaugeConfig: {
+            cards: [
+              { ch: 0, digits: 2, warnHigh: 4.6, dangerHigh: 6.5 },
+              { ch: 2, digits: 2, warnLow: 22.0, dangerLow: 20.0 },
+              { ch: 3, digits: 1, warnHigh: 60.0, dangerHigh: 75.0 },
+            ],
+            bitfieldEnabled: true,
+            bitfieldCh: 5,
+            bitLabels: [
+              "EN",
+              "FOC",
+              "DRV",
+              "ENC",
+              "BUS",
+              "OC",
+              "CAN",
+              "CAL",
+              "T_W",
+              "T_F",
+              "UV",
+              "OV",
+              "STALL",
+              "WDT",
+              "HALL",
+              "ESTOP",
+            ],
+          },
+        },
+      },
+      replay: { active: false, dataset: null, playing: false, speed: 1, cursorMs: 0, durationMs: 0 },
+      connected: true,
+      connecting: false,
+      reconnecting: false,
+      paused: false,
+      estopArmed: false,
+      errorMessage: null,
+      sourceKind: "serial",
+      ports: [
+        {
+          name: "/dev/ttyACM0",
+          portType: "usb",
+          description: "STM32 Virtual ComPort (FOC Drive)",
+          vid: 0x0483,
+          pid: 0x5740,
+        },
+      ],
+      selectedPort: "/dev/ttyACM0",
+      baudRate: 921600,
+      protocol: "just_float",
+      channelCount: 6,
+      channelAliases: {
+        0: "I_alpha",
+        1: "I_beta",
+        2: "Bus_V",
+        3: "MCU_Temp",
+        4: "Speed",
+        5: "Status",
+      },
+      channelUnits: {
+        0: "A",
+        1: "A",
+        2: "V",
+        3: "°C",
+        4: "rpm",
+        5: "bits",
+      },
+      derivedChannels: [],
+      scopeBindings: {
+        scope_1: [0, 1],
+        scope_2: [2, 3],
+      },
+      customSliders: SHOWCASE_SLIDERS,
+      quickCommands: SHOWCASE_COMMANDS,
+      activePeriodicLoops: { cmd_hb: true },
+      frameRateHz: 1000,
+      renderFps: 60,
+      droppedFrames: 0,
+      rxBytesPerSec: 28000,
+      recording: true,
+      recordingFrames: 12000,
+      recordingMarkers: 1,
+      recordingElapsedMs: 12000,
+      dtr: true,
+      rts: false,
+      settingsOpen: false,
+      paletteOpen: false,
+    });
+    telemetryBus.pushBatch(foc.timestampsMs, foc.channels, 6);
+    tailSample = foc.channels.map((c) => c[SAMPLE_COUNT - 1]);
   } else if (scene === "analysis") {
     const imu = buildImuDataset();
     refreshFft = imu.fft;
+    const wbLayout = PRESET_LAYOUTS.standard.map((x) => ({ ...x }));
+    const xyLayout = PRESET_LAYOUTS.xy_gauge.map((x) => ({ ...x }));
     const analysisLayout = [
       { i: "scope_1", x: 0, y: 0, w: 16, h: 13, minW: 8, minH: 6 },
       { i: "attitude", x: 16, y: 0, w: 8, h: 10, minW: 6, minH: 7 },
@@ -559,8 +747,12 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
       theme,
       activePreset: "analysis",
       layout: analysisLayout,
-      tabs: [{ id: "tab_main", title: "频谱姿态", preset: "analysis", layout: analysisLayout }],
-      activeTabId: "tab_main",
+      tabs: [
+        { id: "tab_main", title: "主工作台", preset: "standard", layout: wbLayout },
+        { id: "tab_xy", title: "XY 仪表", preset: "xy_gauge", layout: xyLayout },
+        { id: "tab_ana", title: "频谱姿态", preset: "analysis", layout: analysisLayout },
+      ],
+      activeTabId: "tab_ana",
       replay: { active: false, dataset: null, playing: false, speed: 1, cursorMs: 0, durationMs: 0 },
       connected: true,
       connecting: false,
@@ -640,12 +832,18 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
       { i: "controls", x: 14, y: 0, w: 10, h: 15, minW: 6, minH: 7 },
       { i: "terminal", x: 14, y: 15, w: 10, h: 10, minW: 6, minH: 5 },
     ];
+    const xyLayout = PRESET_LAYOUTS.xy_gauge.map((x) => ({ ...x }));
+    const anaLayout = PRESET_LAYOUTS.analysis.map((x) => ({ ...x }));
     document.documentElement.dataset.theme = theme;
     useAppStore.setState({
       theme,
       activePreset: "standard",
       layout: ctrlLayout,
-      tabs: [{ id: "tab_main", title: "调参工作台", preset: "standard", layout: ctrlLayout }],
+      tabs: [
+        { id: "tab_main", title: "调参工作台", preset: "standard", layout: ctrlLayout },
+        { id: "tab_xy", title: "XY 仪表", preset: "xy_gauge", layout: xyLayout },
+        { id: "tab_ana", title: "频谱姿态", preset: "analysis", layout: anaLayout },
+      ],
       activeTabId: "tab_main",
       replay: { active: false, dataset: null, playing: false, speed: 1, cursorMs: 0, durationMs: 0 },
       connected: true,

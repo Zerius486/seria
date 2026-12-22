@@ -1,7 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import { Play, Plus, Send, Square, Trash2 } from "lucide-react";
+import {
+  Minus,
+  Pencil,
+  Play,
+  Plus,
+  Send,
+  Square,
+  Trash2,
+} from "lucide-react";
 import { CustomSelect, type SelectOption } from "../../components/ui/CustomSelect";
 import { Switch } from "../../components/ui/Switch";
+import { isTauriRuntime, sendTemplatePayload } from "../../lib/ipc";
 import { useAppStore } from "../../stores/useAppStore";
 import type { ChecksumKind, CustomSliderDef } from "../../types/telemetry";
 
@@ -9,40 +18,75 @@ type DeckTab = "commands" | "sliders" | "joystick";
 
 const CHECKSUM_OPTIONS: SelectOption[] = [
   { value: "none", label: "无校验" },
-  { value: "sum8", label: "+SUM8" },
-  { value: "xor8", label: "+XOR8" },
-  { value: "crc8", label: "+CRC8" },
-  { value: "crc16_modbus", label: "+CRC16-Modbus" },
-  { value: "crc16_ccitt", label: "+CRC16-CCITT" },
+  { value: "sum8", label: "SUM8" },
+  { value: "xor8", label: "XOR8" },
+  { value: "crc8", label: "CRC8" },
+  { value: "crc16_modbus", label: "CRC16 Modbus" },
+  { value: "crc16_ccitt", label: "CRC16 CCITT" },
+  { value: "crc32", label: "CRC32" },
 ];
+
+function parseFinite(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (trimmed === "") return fallback;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+interface SliderRowProps {
+  item: CustomSliderDef;
+  onChangeVal: (v: number) => void;
+  onSend: (v: number) => void;
+  onEdit: () => void;
+  onRemove: () => void;
+}
 
 function SliderRow({
   item,
   onChangeVal,
   onSend,
+  onEdit,
   onRemove,
-}: {
-  item: CustomSliderDef;
-  onChangeVal: (v: number) => void;
-  onSend: (v: number) => void;
-  onRemove: () => void;
-}) {
+}: SliderRowProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [editingVal, setEditingVal] = useState(false);
+  const [draftVal, setDraftVal] = useState("");
+  const lastLiveSendRef = useRef(0);
+  const dragStartValRef = useRef(item.val);
 
-  const pct =
-    item.max > item.min
-      ? Math.max(0, Math.min(100, ((item.val - item.min) / (item.max - item.min)) * 100))
-      : 0;
+  const range = Math.max(1e-6, item.max - item.min);
+  const pct = Math.max(0, Math.min(100, ((item.val - item.min) / range) * 100));
 
   const computeVal = (clientX: number) => {
     const el = trackRef.current;
     if (!el) return item.val;
     const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    const raw = item.min + ratio * (item.max - item.min);
-    const snapped = Math.round((raw - item.min) / item.step) * item.step + item.min;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const raw = item.min + ratio * range;
+    const step = Math.max(1e-5, item.step || 1);
+    const snapped = Math.round(raw / step) * step;
     return Number(Math.max(item.min, Math.min(item.max, snapped)).toFixed(item.digits));
+  };
+
+  const stepBy = (delta: number) => {
+    const next = Number(
+      Math.max(item.min, Math.min(item.max, item.val + delta)).toFixed(item.digits)
+    );
+    onChangeVal(next);
+    onSend(next);
+  };
+
+  const commitInlineVal = () => {
+    const n = Number(draftVal.trim());
+    if (Number.isFinite(n)) {
+      const clamped = Number(
+        Math.max(item.min, Math.min(item.max, n)).toFixed(item.digits)
+      );
+      onChangeVal(clamped);
+      onSend(clamped);
+    }
+    setEditingVal(false);
   };
 
   return (
@@ -52,26 +96,80 @@ function SliderRow({
           <span className="font-medium text-[var(--text-primary)] truncate">
             {item.name}
           </span>
-          <span className="text-[10px] font-num text-[var(--text-muted)]">
-            [{item.min}..{item.max}]
+          <span className="px-1 rounded border border-[var(--border-subtle)] text-[9px] font-num uppercase text-[var(--text-muted)] shrink-0">
+            {item.mode}
+            {item.checksum !== "none" ? `+${item.checksum}` : ""}
+            {!item.sendOnRelease ? " · 实时" : ""}
           </span>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <span className="font-num font-semibold text-[var(--text-primary)]">
-            {item.val.toFixed(item.digits)}
-          </span>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => stepBy(-item.step)}
+            title={`减少 ${item.step}`}
+            className="w-5 h-5 flex items-center justify-center rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] cursor-pointer"
+          >
+            <Minus className="w-2.5 h-2.5" />
+          </button>
+
+          {editingVal ? (
+            <input
+              type="number"
+              step="any"
+              autoFocus
+              value={draftVal}
+              onChange={(e) => setDraftVal(e.target.value)}
+              onBlur={commitInlineVal}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitInlineVal();
+                if (e.key === "Escape") setEditingVal(false);
+              }}
+              className="w-16 px-1 py-0.5 rounded border border-[var(--accent)] bg-[var(--bg-card)] text-right font-num text-[11px] outline-none"
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setDraftVal(item.val.toFixed(item.digits));
+                setEditingVal(true);
+              }}
+              title="点击直接输入精确数值"
+              className="min-w-[44px] px-1 py-0.5 rounded hover:bg-[var(--bg-elevated)] text-right font-num font-semibold text-[var(--text-primary)] cursor-text"
+            >
+              {item.val.toFixed(item.digits)}
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => stepBy(item.step)}
+            title={`增加 ${item.step}`}
+            className="w-5 h-5 flex items-center justify-center rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] cursor-pointer"
+          >
+            <Plus className="w-2.5 h-2.5" />
+          </button>
+
           <button
             type="button"
             onClick={() => onSend(item.val)}
-            title="立即发送"
-            className="p-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] cursor-pointer"
+            title="立即发送当前值"
+            className="p-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <Send className="w-3 h-3" />
           </button>
           <button
             type="button"
+            onClick={onEdit}
+            title="编辑滑块参数与模板"
+            className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <Pencil className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
             onClick={onRemove}
-            title="删除"
+            title="删除滑块"
             className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
           >
             <Trash2 className="w-3 h-3" />
@@ -85,18 +183,34 @@ function SliderRow({
           e.preventDefault();
           e.currentTarget.setPointerCapture(e.pointerId);
           setDragging(true);
-          onChangeVal(computeVal(e.clientX));
+          dragStartValRef.current = item.val;
+          const v = computeVal(e.clientX);
+          onChangeVal(v);
+          if (!item.sendOnRelease) {
+            lastLiveSendRef.current = performance.now();
+            onSend(v);
+          }
         }}
         onPointerMove={(e) => {
           if (!dragging) return;
-          onChangeVal(computeVal(e.clientX));
+          const v = computeVal(e.clientX);
+          onChangeVal(v);
+          if (!item.sendOnRelease) {
+            const now = performance.now();
+            if (now - lastLiveSendRef.current >= 33) {
+              lastLiveSendRef.current = now;
+              onSend(v);
+            }
+          }
         }}
         onPointerUp={(e) => {
           if (!dragging) return;
           setDragging(false);
           const v = computeVal(e.clientX);
           onChangeVal(v);
-          if (item.sendOnRelease) onSend(v);
+          if (item.sendOnRelease || v !== dragStartValRef.current) {
+            onSend(v);
+          }
         }}
         className="relative h-4 flex items-center cursor-pointer touch-none"
       >
@@ -115,13 +229,6 @@ function SliderRow({
   );
 }
 
-function parseFinite(raw: string, fallback: number): number {
-  const trimmed = raw.trim();
-  if (trimmed === "") return fallback;
-  const n = Number(trimmed);
-  return Number.isFinite(n) ? n : fallback;
-}
-
 export function ControlsWidget() {
   const quickCommands = useAppStore((s) => s.quickCommands);
   const addQuickCommand = useAppStore((s) => s.addQuickCommand);
@@ -133,6 +240,8 @@ export function ControlsWidget() {
   const updateCustomSlider = useAppStore((s) => s.updateCustomSlider);
   const removeCustomSlider = useAppStore((s) => s.removeCustomSlider);
   const dispatchPayload = useAppStore((s) => s.dispatchPayload);
+  const connected = useAppStore((s) => s.connected);
+  const pushLog = useAppStore((s) => s.pushLog);
   const estopSeq = useAppStore((s) => s.estopSeq);
 
   const [tab, setTab] = useState<DeckTab>("commands");
@@ -146,10 +255,14 @@ export function ControlsWidget() {
   const [cmdInterval, setCmdInterval] = useState("0");
 
   const [slFormOpen, setSlFormOpen] = useState(false);
+  const [editingSliderId, setEditingSliderId] = useState<string | null>(null);
   const [slName, setSlName] = useState("");
   const [slMin, setSlMin] = useState("0");
   const [slMax, setSlMax] = useState("100");
   const [slStep, setSlStep] = useState("1");
+  const [slMode, setSlMode] = useState<"text" | "hex">("text");
+  const [slChecksum, setSlChecksum] = useState<ChecksumKind>("none");
+  const [slSendOnRelease, setSlSendOnRelease] = useState(true);
   const [slTemplate, setSlTemplate] = useState("set {{name}}={{val}}");
 
   const padRef = useRef<HTMLDivElement | null>(null);
@@ -169,10 +282,55 @@ export function ControlsWidget() {
   }, [estopSeq]);
 
   const sendSliderVal = (s: CustomSliderDef, v: number) => {
+    if (isTauriRuntime() && connected) {
+      void sendTemplatePayload({
+        template: s.template,
+        name: s.name,
+        value: v,
+        digits: s.digits,
+        mode: s.mode,
+        lineEnding: s.lineEnding,
+        checksum: s.checksum,
+      })
+        .then(() => {
+          pushLog(
+            "INFO",
+            `TX [${s.mode.toUpperCase()}${s.checksum !== "none" ? `+${s.checksum}` : ""}] ${s.name}=${v.toFixed(s.digits)}`
+          );
+        })
+        .catch((err) => pushLog("ERR", String(err)));
+      return;
+    }
     const formatted = s.template
       .replace(/\{\{name\}\}/g, s.name)
       .replace(/\{\{val\}\}/g, v.toFixed(s.digits));
     void dispatchPayload(formatted, s.mode, s.lineEnding, s.checksum);
+  };
+
+  const resetSliderForm = () => {
+    setEditingSliderId(null);
+    setSlName("");
+    setSlMin("0");
+    setSlMax("100");
+    setSlStep("1");
+    setSlMode("text");
+    setSlChecksum("none");
+    setSlSendOnRelease(true);
+    setSlTemplate("set {{name}}={{val}}");
+    setSlFormOpen(false);
+  };
+
+  const openEditSlider = (s: CustomSliderDef) => {
+    setEditingSliderId(s.id);
+    setSlName(s.name);
+    setSlMin(String(s.min));
+    setSlMax(String(s.max));
+    setSlStep(String(s.step));
+    setSlMode(s.mode);
+    setSlChecksum(s.checksum);
+    setSlSendOnRelease(s.sendOnRelease);
+    setSlTemplate(s.template);
+    setSlFormOpen(true);
   };
 
   const updateJoystick = (clientX: number, clientY: number, forceSend = false) => {
@@ -241,7 +399,14 @@ export function ControlsWidget() {
         {tab === "sliders" && (
           <button
             type="button"
-            onClick={() => setSlFormOpen((v) => !v)}
+            onClick={() => {
+              if (slFormOpen) {
+                resetSliderForm();
+              } else {
+                setEditingSliderId(null);
+                setSlFormOpen(true);
+              }
+            }}
             className="h-6 inline-flex items-center gap-1 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] cursor-pointer"
           >
             <Plus className="w-3 h-3" />
@@ -388,9 +553,7 @@ export function ControlsWidget() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          removeQuickCommand(cmd.id);
-                        }}
+                        onClick={() => removeQuickCommand(cmd.id)}
                         className="p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
@@ -418,6 +581,7 @@ export function ControlsWidget() {
                 />
                 <input
                   type="number"
+                  step="any"
                   value={slMin}
                   onChange={(e) => setSlMin(e.target.value)}
                   placeholder="Min"
@@ -425,18 +589,59 @@ export function ControlsWidget() {
                 />
                 <input
                   type="number"
+                  step="any"
                   value={slMax}
                   onChange={(e) => setSlMax(e.target.value)}
                   placeholder="Max"
                   className="px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-num outline-none"
                 />
               </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextMode = slMode === "text" ? "hex" : "text";
+                    setSlMode(nextMode);
+                    if (!editingSliderId) {
+                      setSlTemplate(
+                        nextMode === "hex"
+                          ? "AA 55 01 {{val:f32_le}}"
+                          : "set {{name}}={{val}}"
+                      );
+                    }
+                  }}
+                  className="px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11px] font-num uppercase cursor-pointer"
+                >
+                  {slMode}
+                </button>
+                <CustomSelect
+                  value={slChecksum}
+                  options={CHECKSUM_OPTIONS}
+                  onChange={(v) => setSlChecksum(v as ChecksumKind)}
+                  className="w-32"
+                  menuWidthClass="w-36"
+                />
+                <div className="flex items-center gap-1.5 ml-auto text-[11px] text-[var(--text-muted)]">
+                  <span>{slSendOnRelease ? "松手发" : "拖动实时发"}</span>
+                  <Switch
+                    checked={!slSendOnRelease}
+                    onChange={(live) => setSlSendOnRelease(!live)}
+                    ariaLabel="拖动实时下发"
+                  />
+                </div>
+              </div>
+
               <div className="flex gap-1.5">
                 <input
                   type="text"
                   value={slTemplate}
                   onChange={(e) => setSlTemplate(e.target.value)}
-                  placeholder="下发模板 (如 set {{name}}={{val}})"
+                  placeholder={
+                    slMode === "hex"
+                      ? "AA 55 01 {{val:f32_le}} 或 {{val*100:i16_be}}"
+                      : "set {{name}}={{val:.2f}}"
+                  }
                   className="flex-1 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs font-terminal outline-none"
                 />
                 <input
@@ -455,23 +660,33 @@ export function ControlsWidget() {
                     const min = parseFinite(slMin, 0);
                     const max = parseFinite(slMax, 100);
                     const step = Math.max(1e-4, parseFinite(slStep, 1));
-                    const digits = step < 0.1 ? 3 : step < 1 ? 2 : 0;
-                    addCustomSlider({
-                      id: `sl_${Date.now()}`,
+                    const digits = step < 0.01 ? 4 : step < 0.1 ? 3 : step < 1 ? 2 : 0;
+                    const payload: CustomSliderDef = {
+                      id: editingSliderId ?? `sl_${Date.now()}`,
                       name,
-                      val: min,
+                      val: editingSliderId
+                        ? Math.max(min, Math.min(max, customSliders.find((s) => s.id === editingSliderId)?.val ?? min))
+                        : min,
                       min,
                       max,
                       step,
                       digits,
-                      template: slTemplate.trim() || `${name}={{val}}`,
-                      mode: "text",
-                      lineEnding: "lf",
-                      checksum: "none",
-                      sendOnRelease: true,
-                    });
-                    setSlName("");
-                    setSlFormOpen(false);
+                      template:
+                        slTemplate.trim() ||
+                        (slMode === "hex"
+                          ? "AA 55 {{val:f32_le}}"
+                          : `${name}={{val}}`),
+                      mode: slMode,
+                      lineEnding: slMode === "text" ? "lf" : "none",
+                      checksum: slChecksum,
+                      sendOnRelease: slSendOnRelease,
+                    };
+                    if (editingSliderId) {
+                      updateCustomSlider(editingSliderId, payload);
+                    } else {
+                      addCustomSlider(payload);
+                    }
+                    resetSliderForm();
                   }}
                   className="px-2.5 py-1 rounded font-medium cursor-pointer"
                   style={{
@@ -479,8 +694,13 @@ export function ControlsWidget() {
                     color: "var(--primary-fg)",
                   }}
                 >
-                  添加
+                  {editingSliderId ? "更新" : "添加"}
                 </button>
+              </div>
+              <div className="text-[10px] text-[var(--text-muted)] font-terminal">
+                {slMode === "hex"
+                  ? "HEX 支持: {{val:f32_le}} {{val:f32_be}} {{val*100:i16_le}} {{val:u16_be}} {{val:i32_le}} {{val:u8}} {{val:i8}}"
+                  : "文本支持: {{name}} {{val}} {{val:.3f}} {{val*100:i16}}"}
               </div>
             </div>
           )}
@@ -489,7 +709,7 @@ export function ControlsWidget() {
             <div className="flex-1 flex flex-col items-center justify-center text-center text-[var(--text-muted)] p-4">
               <span>暂无自定义参数滑块</span>
               <span className="text-[11px] mt-1">
-                按你的下位机协议自由定义变量名、范围和发送模板，松手安全下发
+                支持 Text 与 HEX 二进制打包模板（f32/i16/u8 + 自动 CRC）、点击精确输入与拖动实时下发
               </span>
             </div>
           ) : (
@@ -500,6 +720,7 @@ export function ControlsWidget() {
                   item={s}
                   onChangeVal={(v) => updateCustomSlider(s.id, { val: v })}
                   onSend={(v) => sendSliderVal(s, v)}
+                  onEdit={() => openEditSlider(s)}
                   onRemove={() => removeCustomSlider(s.id)}
                 />
               ))}

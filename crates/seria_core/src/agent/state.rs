@@ -1,6 +1,7 @@
 use crate::analytics::ControlMetrics;
 use crate::error::AppError;
 use crate::protocol::checksum::ChecksumKind;
+use crate::protocol::tx_template::render_template_preview;
 use crate::recorder::{
     build_telemetry_schema, build_unique_alias_keys, encode_frame_json, escape_csv,
     resolve_sessions_base_dir, utc_now_parts, ChannelMetaInfo, RecordingStatus,
@@ -1011,11 +1012,13 @@ impl AgentSharedState {
             }
         }
 
-        let formatted_val = format!("{:.*}", slider.digits.min(8), clamped);
-        let payload = slider
-            .template
-            .replace("{{name}}", &slider.name)
-            .replace("{{val}}", &formatted_val);
+        let payload = render_template_preview(
+            &slider.template,
+            &slider.name,
+            clamped,
+            slider.digits.min(8),
+            &slider.mode,
+        )?;
 
         Ok((
             gate.config.tx_policy,

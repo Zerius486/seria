@@ -92,6 +92,18 @@ export async function sendPayload(
   });
 }
 
+export async function sendTemplatePayload(params: {
+  template: string;
+  name: string;
+  value: number;
+  digits: number;
+  mode: "text" | "hex";
+  lineEnding: "lf" | "crlf" | "none";
+  checksum: ChecksumKind;
+}): Promise<void> {
+  await invoke("send_template_payload", params);
+}
+
 export async function triggerEstop(
   payload?: string,
   mode?: "text" | "hex",

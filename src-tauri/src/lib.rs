@@ -44,6 +44,7 @@ pub fn run() {
             commands::set_hex_capture,
             commands::set_control_signals,
             commands::send_payload,
+            commands::send_template_payload,
             commands::trigger_estop,
             commands::reset_estop,
             commands::send_command,

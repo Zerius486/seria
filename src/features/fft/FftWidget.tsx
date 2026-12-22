@@ -7,6 +7,7 @@ import {
   MAX_RAW_CHANNELS,
   telemetryBus,
 } from "../../lib/telemetryBus";
+import { CANVAS_SANS_FONT, useDevicePixelRatio } from "../../lib/useDevicePixelRatio";
 import { useAppStore } from "../../stores/useAppStore";
 import type { FftFrame } from "../../types/telemetry";
 
@@ -24,6 +25,7 @@ export function FftWidget() {
   const plotRef = useRef<uPlot | null>(null);
 
   const theme = useAppStore((s) => s.theme);
+  const dpr = useDevicePixelRatio();
   const channelCount = useAppStore((s) => s.channelCount);
   const channelAliases = useAppStore((s) => s.channelAliases);
   const derivedChannels = useAppStore((s) => s.derivedChannels);
@@ -48,7 +50,7 @@ export function FftWidget() {
     const textColor = getCssVar("--text-muted", "#71717a");
     const gridColor = getCssVar("--grid-line", "rgba(255,255,255,0.055)");
     const strokeColor = getCssVar(getChannelColorVar(fftChannel), "#38bdf8");
-    const axisFont = '11px "Geist Variable", "Geist", sans-serif';
+    const axisFont = `11px ${CANVAS_SANS_FONT}`;
 
     const opts: uPlot.Options = {
       width: Math.max(200, el.clientWidth),
@@ -120,7 +122,7 @@ export function FftWidget() {
       u.destroy();
       plotRef.current = null;
     };
-  }, [theme, fftChannel]);
+  }, [theme, dpr, fftChannel]);
 
   const chOptions: SelectOption[] = [
     ...Array.from({ length: channelCount }, (_, i) => ({

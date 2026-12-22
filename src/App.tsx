@@ -6,6 +6,7 @@ import { GridCanvas } from "./components/GridCanvas";
 import { StatusBar } from "./components/StatusBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { CommandPalette } from "./components/CommandPalette";
+import { ToastHost } from "./components/ToastHost";
 import { isTauriRuntime } from "./lib/ipc";
 import { useAppStore } from "./stores/useAppStore";
 import type { PendingAgentAction } from "./types/telemetry";
@@ -221,6 +222,7 @@ export function App() {
       <StatusBar />
       <SettingsModal />
       <CommandPalette />
+      <ToastHost />
     </div>
   );
 }

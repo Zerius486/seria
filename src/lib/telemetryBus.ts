@@ -4,7 +4,7 @@ import type { DerivedChannelDef, FftFrame } from "../types/telemetry";
 export const MAX_RAW_CHANNELS = 16;
 export const MAX_DERIVED_CHANNELS = 4;
 export const TOTAL_CHANNELS = MAX_RAW_CHANNELS + MAX_DERIVED_CHANNELS;
-export const RING_CAPACITY = 65536;
+export const RING_CAPACITY = 262144;
 const HEX_RING_CAPACITY = 65536;
 
 export function getChannelColorVar(idx: number): string {
@@ -30,6 +30,22 @@ export interface WindowSlice {
   yMin: number;
   yMax: number;
   hasSamples: boolean;
+  isRawSamples: boolean;
+  anchorLatestSec: number;
+  oldestOffsetSec: number;
+}
+
+export interface ChannelRangeStats {
+  chIdx: number;
+  yA: number;
+  yB: number;
+  dy: number;
+  min: number;
+  max: number;
+  mean: number;
+  rms: number;
+  vpp: number;
+  count: number;
 }
 
 class TelemetryBus {
@@ -59,12 +75,14 @@ class TelemetryBus {
   public currentFps = 0;
   public detectedChannels = 6;
   public paused = false;
+  public pausedAnchorSec: number | null = null;
 
   clear() {
     this.head = 0;
     this.count = 0;
     this.sampleSeq = 0;
     this.hasPrevDeriv = false;
+    this.pausedAnchorSec = null;
     this.hexBuffer = [];
     this.fftFrame = null;
     this.fpsFrames = 0;
@@ -73,6 +91,17 @@ class TelemetryBus {
     this.scheduleNotify();
     this.notifyFft();
     this.notifyHex();
+  }
+
+  setPaused(paused: boolean) {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    if (paused) {
+      this.pausedAnchorSec = this.count > 0 ? this.getLatestTimestampSec() : null;
+    } else {
+      this.pausedAnchorSec = null;
+      this.scheduleNotify();
+    }
   }
 
   setDerivedDefs(defs: DerivedChannelDef[]) {
@@ -85,7 +114,7 @@ class TelemetryBus {
     channelCount: number,
     incomingDerived?: number[][]
   ) {
-    if (this.paused || timestampsMs.length === 0) return;
+    if (timestampsMs.length === 0) return;
     if (channelCount > 0 && channelCount <= MAX_RAW_CHANNELS) {
       this.detectedChannels = channelCount;
     }
@@ -145,7 +174,9 @@ class TelemetryBus {
       this.sampleSeq += 1;
     }
 
-    this.scheduleNotify();
+    if (!this.paused) {
+      this.scheduleNotify();
+    }
   }
 
   pushFft(frame: FftFrame) {
@@ -188,6 +219,104 @@ class TelemetryBus {
     if (this.count === 0) return 0;
     const lastSlot = (this.head - 1 + RING_CAPACITY) % RING_CAPACITY;
     return this.timestamps[lastSlot];
+  }
+
+  getOldestTimestampSec(): number {
+    if (this.count === 0) return 0;
+    const oldestSlot = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+    return this.timestamps[oldestSlot];
+  }
+
+  getHistorySpanSec(): number {
+    if (this.count < 2) return 0;
+    return Math.max(0, this.getLatestTimestampSec() - this.getOldestTimestampSec());
+  }
+
+  private lowerBoundLogical(targetSec: number): number {
+    const oldestOffset = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+    let lo = 0;
+    let hi = this.count - 1;
+    let ans = this.count - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const slot = (oldestOffset + mid) % RING_CAPACITY;
+      if (this.timestamps[slot] >= targetSec) {
+        ans = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return ans;
+  }
+
+  private upperBoundLogical(targetSec: number): number {
+    const oldestOffset = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+    let lo = 0;
+    let hi = this.count - 1;
+    let ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const slot = (oldestOffset + mid) % RING_CAPACITY;
+      if (this.timestamps[slot] <= targetSec) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  }
+
+  computeRangeStats(
+    channelIndices: number[],
+    tASec: number,
+    tBSec: number
+  ): ChannelRangeStats[] {
+    if (this.count === 0 || channelIndices.length === 0) return [];
+    const oldestOffset = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+    const idxA = this.lowerBoundLogical(tASec);
+    const idxB = this.lowerBoundLogical(tBSec);
+    const lo = Math.min(idxA, idxB);
+    const hi = Math.max(idxA, idxB);
+    const slotA = (oldestOffset + idxA) % RING_CAPACITY;
+    const slotB = (oldestOffset + idxB) % RING_CAPACITY;
+
+    return channelIndices.map((chIdx) => {
+      const arr = this.channels[chIdx];
+      const yA = arr?.[slotA] ?? 0;
+      const yB = arr?.[slotB] ?? 0;
+      let min = Infinity;
+      let max = -Infinity;
+      let sum = 0;
+      let sqSum = 0;
+      let n = 0;
+      if (arr) {
+        for (let k = lo; k <= hi; k++) {
+          const v = arr[(oldestOffset + k) % RING_CAPACITY];
+          if (v < min) min = v;
+          if (v > max) max = v;
+          sum += v;
+          sqSum += v * v;
+          n += 1;
+        }
+      }
+      if (n === 0 || !Number.isFinite(min) || !Number.isFinite(max)) {
+        return { chIdx, yA, yB, dy: yB - yA, min: 0, max: 0, mean: 0, rms: 0, vpp: 0, count: 0 };
+      }
+      return {
+        chIdx,
+        yA,
+        yB,
+        dy: yB - yA,
+        min,
+        max,
+        mean: sum / n,
+        rms: Math.sqrt(sqSum / n),
+        vpp: max - min,
+        count: n,
+      };
+    });
   }
 
   getSampleSeq(): number {
@@ -269,7 +398,8 @@ class TelemetryBus {
     windowSec: number,
     channelIndices: number[],
     visibleFlags: boolean[],
-    maxBuckets: number
+    maxBuckets: number,
+    anchorEndSec?: number
   ): WindowSlice {
     if (channelIndices.length === 0) {
       return {
@@ -277,6 +407,9 @@ class TelemetryBus {
         yMin: -1,
         yMax: 1,
         hasSamples: this.count > 0,
+        isRawSamples: true,
+        anchorLatestSec: this.count > 0 ? this.getLatestTimestampSec() : 0,
+        oldestOffsetSec: this.count > 0 ? -this.getHistorySpanSec() : 0,
       };
     }
 
@@ -289,29 +422,25 @@ class TelemetryBus {
         yMin: -1,
         yMax: 1,
         hasSamples: false,
+        isRawSamples: true,
+        anchorLatestSec: 0,
+        oldestOffsetSec: 0,
       };
     }
 
-    const latestSlot = (this.head - 1 + RING_CAPACITY) % RING_CAPACITY;
-    const latest = this.timestamps[latestSlot];
-    const minTs = latest - windowSec;
     const oldestOffset = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+    const latestSlot = (this.head - 1 + RING_CAPACITY) % RING_CAPACITY;
+    const liveLatest = this.timestamps[latestSlot];
+    const oldestTs = this.timestamps[oldestOffset];
 
-    let lo = 0;
-    let hi = this.count - 1;
-    let startLogical = this.count - 1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const slot = (oldestOffset + mid) % RING_CAPACITY;
-      if (this.timestamps[slot] >= minTs) {
-        startLogical = mid;
-        hi = mid - 1;
-      } else {
-        lo = mid + 1;
-      }
-    }
+    const rawAnchor = anchorEndSec ?? this.pausedAnchorSec ?? liveLatest;
+    const effectiveEnd = Math.min(liveLatest, Math.max(oldestTs, rawAnchor));
+    const minTs = effectiveEnd - windowSec;
 
-    const totalSamples = this.count - startLogical;
+    const startLogical = this.lowerBoundLogical(minTs);
+    const endLogical = Math.max(startLogical, this.upperBoundLogical(effectiveEnd));
+
+    const totalSamples = endLogical - startLogical + 1;
     const chCount = channelIndices.length;
 
     let yMin = Infinity;
@@ -326,7 +455,7 @@ class TelemetryBus {
 
       for (let i = 0; i < totalSamples; i++) {
         const slot = (oldestOffset + startLogical + i) % RING_CAPACITY;
-        outT[i] = this.timestamps[slot] - latest;
+        outT[i] = this.timestamps[slot] - effectiveEnd;
         for (let c = 0; c < chCount; c++) {
           const val = this.channels[channelIndices[c]]?.[slot] ?? 0;
           outCh[c][i] = val;
@@ -346,6 +475,9 @@ class TelemetryBus {
         yMin,
         yMax,
         hasSamples: true,
+        isRawSamples: true,
+        anchorLatestSec: effectiveEnd,
+        oldestOffsetSec: oldestTs - liveLatest,
       };
     }
 
@@ -364,52 +496,44 @@ class TelemetryBus {
         Math.max(bStart, Math.floor((b + 1) * step) - 1)
       );
 
-      let trackCh = channelIndices[0];
-      for (let c = 0; c < chCount; c++) {
-        if (visibleFlags[c]) {
-          trackCh = channelIndices[c];
-          break;
-        }
-      }
+      const startSlot = (oldestOffset + startLogical + bStart) % RING_CAPACITY;
+      const endSlot = (oldestOffset + startLogical + bEnd) % RING_CAPACITY;
+      outT[writeIdx] = this.timestamps[startSlot] - effectiveEnd;
+      outT[writeIdx + 1] = this.timestamps[endSlot] - effectiveEnd;
 
-      let minSlot = (oldestOffset + startLogical + bStart) % RING_CAPACITY;
-      let maxSlot = minSlot;
-      let minLogical = bStart;
-      let maxLogical = bStart;
-      let bMinVal = this.channels[trackCh]?.[minSlot] ?? 0;
-      let bMaxVal = bMinVal;
-
-      for (let k = bStart; k <= bEnd; k++) {
-        const slot = (oldestOffset + startLogical + k) % RING_CAPACITY;
-        const v = this.channels[trackCh]?.[slot] ?? 0;
-        if (v < bMinVal) {
-          bMinVal = v;
-          minSlot = slot;
-          minLogical = k;
-        }
-        if (v > bMaxVal) {
-          bMaxVal = v;
-          maxSlot = slot;
-          maxLogical = k;
-        }
-
-        for (let c = 0; c < chCount; c++) {
-          if (!visibleFlags[c]) continue;
-          const cv = this.channels[channelIndices[c]]?.[slot] ?? 0;
-          if (cv < yMin) yMin = cv;
-          if (cv > yMax) yMax = cv;
-        }
-      }
-
-      const firstSlot = minLogical <= maxLogical ? minSlot : maxSlot;
-      const secondSlot = minLogical <= maxLogical ? maxSlot : minSlot;
-
-      outT[writeIdx] = this.timestamps[firstSlot] - latest;
-      outT[writeIdx + 1] = this.timestamps[secondSlot] - latest;
+      // Per-channel order-preserving min-max envelope prevents spikes on non-first channels from vanishing.
       for (let c = 0; c < chCount; c++) {
         const chArr = this.channels[channelIndices[c]];
-        outCh[c][writeIdx] = chArr?.[firstSlot] ?? 0;
-        outCh[c][writeIdx + 1] = chArr?.[secondSlot] ?? 0;
+        if (!chArr) continue;
+        let bMinVal = chArr[startSlot];
+        let bMaxVal = bMinVal;
+        let minK = bStart;
+        let maxK = bStart;
+
+        for (let k = bStart + 1; k <= bEnd; k++) {
+          const v = chArr[(oldestOffset + startLogical + k) % RING_CAPACITY];
+          if (v < bMinVal) {
+            bMinVal = v;
+            minK = k;
+          }
+          if (v > bMaxVal) {
+            bMaxVal = v;
+            maxK = k;
+          }
+        }
+
+        if (minK <= maxK) {
+          outCh[c][writeIdx] = bMinVal;
+          outCh[c][writeIdx + 1] = bMaxVal;
+        } else {
+          outCh[c][writeIdx] = bMaxVal;
+          outCh[c][writeIdx + 1] = bMinVal;
+        }
+
+        if (visibleFlags[c]) {
+          if (bMinVal < yMin) yMin = bMinVal;
+          if (bMaxVal > yMax) yMax = bMaxVal;
+        }
       }
       writeIdx += 2;
     }
@@ -424,6 +548,9 @@ class TelemetryBus {
       yMin,
       yMax,
       hasSamples: true,
+      isRawSamples: false,
+      anchorLatestSec: effectiveEnd,
+      oldestOffsetSec: oldestTs - liveLatest,
     };
   }
 

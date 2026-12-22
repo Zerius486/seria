@@ -15,6 +15,7 @@ use crate::analytics::{ControlAnalytics, ControlMetrics};
 use crate::error::AppError;
 use crate::protocol::checksum::{append_checksum, parse_hex_bytes, ChecksumKind};
 use crate::protocol::custom_struct::StructSchema;
+use crate::protocol::tx_template::render_template_bytes;
 use crate::protocol::{FrameDecoder, StreamProtocol};
 use crate::recorder::{
     RecordMarker, RecordStartConfig, RecorderManager, RecorderTap, RecordingStatus,
@@ -986,6 +987,29 @@ impl SessionManager {
         checksum: ChecksumKind,
     ) -> Result<(), AppError> {
         let bytes = build_tx_bytes(&payload, &mode, &line_ending, checksum)?;
+        self.write_raw_bytes(&bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_template_payload(
+        &self,
+        template: String,
+        name: String,
+        value: f64,
+        digits: usize,
+        mode: String,
+        line_ending: String,
+        checksum: ChecksumKind,
+    ) -> Result<(), AppError> {
+        let bytes = render_template_bytes(
+            &template,
+            &name,
+            value,
+            digits,
+            &mode,
+            &line_ending,
+            checksum,
+        )?;
         self.write_raw_bytes(&bytes)
     }
 

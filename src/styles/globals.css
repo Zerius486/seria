@@ -94,7 +94,7 @@ body,
   padding: 0;
   background-color: var(--bg-canvas);
   color: var(--text-primary);
-  font-family: "Geist Variable", "Geist", "Inter", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "Geist Variable", "Geist", "Inter", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -107,7 +107,7 @@ body,
 
 /* Dedicated monospace strictly for raw terminal logs */
 .font-terminal {
-  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  font-family: "Cascadia Mono", "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
   font-variant-numeric: tabular-nums;
 }
 
@@ -135,6 +135,7 @@ body,
   background-color: var(--bg-canvas);
   background-image: radial-gradient(var(--dot-color) 1px, transparent 1px);
   background-size: 16px 16px;
+  background-attachment: local;
 }
 
 .widget-card {
@@ -156,6 +157,7 @@ body,
     linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
   background-size: calc((100% - 12px) / 24) 32px;
   background-position: 6px 6px;
+  background-attachment: local;
 }
 
 /* react-grid-layout crisp snap styling */

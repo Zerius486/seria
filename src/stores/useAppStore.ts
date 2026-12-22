@@ -241,7 +241,15 @@ function syncAgentWorkspaceNow(state: AppState) {
   }).catch(() => {});
 }
 
+export interface ToastItem {
+  id: number;
+  level: "success" | "info" | "error";
+  title: string;
+  detail?: string;
+}
+
 let logCounter = 1;
+let toastCounter = 1;
 let lastUiStatsUpdate = 0;
 let recordPollTimer: number | null = null;
 
@@ -328,6 +336,7 @@ interface AppState {
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   paletteOpen: boolean;
+  toasts: ToastItem[];
 
   agentBridgeConfig: AgentBridgeConfig;
   agentBridgeStatus: AgentBridgeStatus | null;
@@ -424,6 +433,8 @@ interface AppState {
   clearSnapshots: () => void;
   pushLog: (level: string, message: string) => void;
   clearLogs: () => void;
+  pushToast: (level: ToastItem["level"], title: string, detail?: string) => void;
+  dismissToast: (id: number) => void;
   exportWorkspaceJson: () => string;
   importWorkspaceJson: (raw: string) => boolean;
   saveExport: (filename: string, content: string) => Promise<void>;
@@ -534,6 +545,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   settingsTab: "protocol",
   paletteOpen: false,
+  toasts: [],
 
   agentBridgeConfig: {
     ...DEFAULT_AGENT_BRIDGE_CONFIG,
@@ -871,7 +883,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   togglePause: () => {
     const next = !get().paused;
-    telemetryBus.paused = next;
+    telemetryBus.setPaused(next);
     set({ paused: next });
   },
 
@@ -1060,6 +1072,11 @@ export const useAppStore = create<AppState>((set, get) => ({
           "OK",
           `REC saved (${summary.frames} frames, ${summary.markers} tags, drop=${dropCount}, gaps=${gapCount}) -> ${summary.mcapPath}`
         );
+        get().pushToast(
+          "success",
+          `录包已保存 (${summary.frames} 帧)`,
+          summary.mcapPath
+        );
       } catch (err) {
         set({ recording: false });
         get().pushLog("ERR", String(err));
@@ -1084,9 +1101,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const csvPath = await exportMcapToCsv(last.mcapPath);
       get().pushLog("OK", `Exported full CSV -> ${csvPath}`);
+      get().pushToast("success", "CSV 导出完成", csvPath);
     } catch (err) {
       get().pushLog("ERR", String(err));
       set({ errorMessage: String(err) });
+      get().pushToast("error", "CSV 导出失败", String(err));
     }
   },
 
@@ -1294,11 +1313,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       try {
         await triggerEstop(estopPayload, estopMode);
         pushLog("ERR", `TX E-STOP (${estopMode.toUpperCase()}): ${estopPayload}`);
+        get().pushToast("error", "E-STOP 已触发", `已下发 ${estopPayload} 并停止全部周期发包`);
       } catch (err) {
         pushLog("ERR", String(err));
+        get().pushToast("error", "E-STOP 下发失败", String(err));
       }
     } else {
       pushLog("ERR", "E-STOP triggered (not connected)");
+      get().pushToast("error", "E-STOP 已触发", "当前未连接设备，已锁定安全策略");
     }
   },
 
@@ -1314,6 +1336,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     }
     get().pushLog("INFO", "E-STOP cleared");
+    get().pushToast("info", "E-STOP 已复位", "定时发包不会自动恢复");
   },
 
   syncBackendSessionState: async () => {
@@ -1401,6 +1424,20 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   clearLogs: () => set({ logs: [] }),
+
+  pushToast: (level, title, detail) => {
+    const id = toastCounter++;
+    set({
+      toasts: [...get().toasts, { id, level, title, detail }].slice(-4),
+    });
+    window.setTimeout(() => {
+      set({ toasts: get().toasts.filter((t) => t.id !== id) });
+    }, 3500);
+  },
+
+  dismissToast: (id) => {
+    set({ toasts: get().toasts.filter((t) => t.id !== id) });
+  },
 
   exportWorkspaceJson: () => {
     const s = get();
@@ -1493,6 +1530,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       saveWorkspace(get());
       void get().initAgentBridge();
       get().pushLog("OK", "Workspace profile imported");
+      get().pushToast("success", "工程配置已导入");
       return true;
     } catch {
       return false;
@@ -1509,13 +1547,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       a.click();
       URL.revokeObjectURL(url);
       get().pushLog("OK", `Exported ${filename}`);
+      get().pushToast("success", "文件已导出", filename);
       return;
     }
     try {
       const savedPath = await saveExportFile(filename, content);
       get().pushLog("OK", `Exported -> ${savedPath}`);
+      get().pushToast("success", "文件已保存", savedPath);
     } catch (err) {
       get().pushLog("ERR", String(err));
+      get().pushToast("error", "文件导出失败", String(err));
     }
   },
 }));

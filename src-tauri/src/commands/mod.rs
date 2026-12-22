@@ -105,6 +105,25 @@ pub async fn send_payload(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn send_template_payload(
+    template: String,
+    name: String,
+    value: f64,
+    digits: usize,
+    mode: String,
+    line_ending: String,
+    checksum: ChecksumKind,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || {
+        mgr.send_template_payload(template, name, value, digits, mode, line_ending, checksum)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn trigger_estop(
     payload: Option<String>,
     mode: Option<String>,

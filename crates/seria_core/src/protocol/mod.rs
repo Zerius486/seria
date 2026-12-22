@@ -4,6 +4,7 @@ pub mod firewater;
 pub mod justfloat;
 pub mod raw_data;
 pub mod regex_kv;
+pub mod tx_template;
 
 use crate::error::AppError;
 use custom_struct::{CustomStructParser, StructSchema};

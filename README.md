@@ -80,3 +80,7 @@ pnpm tauri build
 pnpm install
 pnpm tauri build
 ```
+
+## 许可证
+
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可协议（`LicenseRef-MITNC-1.0`）。

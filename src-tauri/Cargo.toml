@@ -1,9 +1,10 @@
 [package]
 name = "seria"
-version = "1.2.0"
+version = "1.2.1"
 description = "High-performance robotics & serial port debugging workbench"
 authors = ["seria"]
 edition = "2021"
+license-file = "../LICENSE"
 
 [lib]
 name = "seria_lib"

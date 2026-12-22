@@ -72,6 +72,8 @@ export interface ConnectConfig {
   autoReconnect: boolean;
   regexPattern?: string;
   structSchema?: StructSchema;
+  dtr?: boolean;
+  rts?: boolean;
 }
 
 export interface PortInfo {
@@ -83,6 +85,8 @@ export interface PortInfo {
   serialNumber?: string | null;
   manufacturer?: string | null;
   product?: string | null;
+  interface?: number | null;
+  location?: string | null;
 }
 
 export interface ControlMetrics {
@@ -299,6 +303,25 @@ export interface AgentBridgeStatus {
   txPolicy: AgentTxPolicy;
   estopLocked: boolean;
   pendingAction: PendingAgentAction | null;
+}
+
+export interface PeriodicTxSpec {
+  id: string;
+  payload: string;
+  mode: "text" | "hex";
+  lineEnding: "lf" | "crlf" | "none";
+  checksum: ChecksumKind;
+  intervalMs: number;
+}
+
+export interface SessionStateSnapshot {
+  connected: boolean;
+  sourceKind: string;
+  endpoint: string;
+  protocol: string;
+  estopLocked: boolean;
+  activePeriodicIds: string[];
+  recording: RecordingStatus;
 }
 
 export type GridLayoutArray = Layout;

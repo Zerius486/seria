@@ -21,8 +21,8 @@ mod tests {
     use std::net::TcpStream;
     use std::sync::{atomic::AtomicBool, Arc, Mutex};
     use std::thread;
+    use crate::UiEventEmitter;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use tauri::AppHandle;
 
     struct DummyHost {
         state: Arc<AgentSharedState>,
@@ -64,7 +64,7 @@ mod tests {
             self.sent.lock().unwrap().push(payload);
             Ok(())
         }
-        fn app_handle(&self) -> Option<AppHandle> {
+        fn ui_emitter(&self) -> Option<Arc<dyn UiEventEmitter>> {
             None
         }
     }

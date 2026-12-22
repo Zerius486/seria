@@ -16,20 +16,21 @@ use crate::recorder::{
     RecordMarker, RecordStartConfig, RecorderManager, RecorderTap, RecordingStatus,
     RecordingSummary,
 };
+use crate::{TelemetrySink, UiEventEmitter};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use mock::{MockMode, MockPlant};
 use ports::PortInfo;
 use serde::{Deserialize, Serialize};
-use serialport::{DataBits, FlowControl, Parity, SerialPortType, StopBits};
+use serialport::{DataBits, FlowControl, Location, Parity, SerialPortInfo, SerialPortType, StopBits};
+use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::ipc::Channel;
-use tauri::AppHandle;
 
 const MAX_STREAM_CHANNELS: usize = 16;
 const FLUSH_INTERVAL: Duration = Duration::from_micros(8_000);
@@ -92,6 +93,33 @@ pub struct ConnectConfig {
     pub regex_pattern: Option<String>,
     #[serde(default)]
     pub struct_schema: Option<StructSchema>,
+    #[serde(default)]
+    pub dtr: Option<bool>,
+    #[serde(default)]
+    pub rts: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodicTxSpec {
+    pub id: String,
+    pub payload: String,
+    pub mode: String,
+    pub line_ending: String,
+    pub checksum: ChecksumKind,
+    pub interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStateSnapshot {
+    pub connected: bool,
+    pub source_kind: String,
+    pub endpoint: String,
+    pub protocol: String,
+    pub estop_locked: bool,
+    pub active_periodic_ids: Vec<String>,
+    pub recording: RecordingStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,10 +158,20 @@ pub enum TelemetryEvent {
     },
 }
 
+enum SerialIoCmd {
+    Write(Vec<u8>),
+    SetSignals { dtr: Option<bool>, rts: Option<bool> },
+}
+
+const SERIAL_CMD_QUEUE_CAP: usize = 256;
+
 #[derive(Clone)]
 enum TxSink {
     None,
-    Serial(Arc<Mutex<Option<Box<dyn serialport::SerialPort>>>>),
+    Serial {
+        cmd_tx: Sender<SerialIoCmd>,
+        ready: Arc<AtomicBool>,
+    },
     Tcp(Arc<Mutex<Option<TcpStream>>>),
     Udp {
         socket: Arc<UdpSocket>,
@@ -145,16 +183,18 @@ impl TxSink {
     fn write_bytes(&self, data: &[u8]) -> Result<(), AppError> {
         match self {
             Self::None => Ok(()),
-            Self::Serial(slot) => {
-                let mut guard = slot
-                    .lock()
-                    .map_err(|_| AppError::Message("Serial TX lock poisoned".into()))?;
-                if let Some(w) = guard.as_mut() {
-                    w.write_all(data)?;
-                    w.flush()?;
-                    Ok(())
-                } else {
-                    Err(AppError::Message("串口正在重连中，请稍候".into()))
+            Self::Serial { cmd_tx, ready } => {
+                if !ready.load(Ordering::Acquire) {
+                    return Err(AppError::Message("串口正在重连中，请稍候".into()));
+                }
+                match cmd_tx.try_send(SerialIoCmd::Write(data.to_vec())) {
+                    Ok(()) => Ok(()),
+                    Err(TrySendError::Full(_)) => {
+                        Err(AppError::Message("串口发送队列已满，请降低发包频率".into()))
+                    }
+                    Err(TrySendError::Disconnected(_)) => {
+                        Err(AppError::Message("串口 I/O 线程已退出".into()))
+                    }
                 }
             }
             Self::Tcp(stream_slot) => {
@@ -184,22 +224,223 @@ impl TxSink {
     }
 
     fn set_control_signals(&self, dtr: Option<bool>, rts: Option<bool>) -> Result<(), AppError> {
-        if let Self::Serial(slot) = self {
-            let mut guard = slot
-                .lock()
-                .map_err(|_| AppError::Message("Serial TX lock poisoned".into()))?;
-            if let Some(w) = guard.as_mut() {
-                if let Some(v) = dtr {
-                    w.write_data_terminal_ready(v)
-                        .map_err(|e| AppError::Message(format!("设置 DTR 失败: {e}")))?;
+        if let Self::Serial { cmd_tx, .. } = self {
+            match cmd_tx.try_send(SerialIoCmd::SetSignals { dtr, rts }) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {
+                    return Err(AppError::Message("串口控制队列已满，请稍后重试".into()));
                 }
-                if let Some(v) = rts {
-                    w.write_request_to_send(v)
-                        .map_err(|e| AppError::Message(format!("设置 RTS 失败: {e}")))?;
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(AppError::Message("串口 I/O 线程已退出".into()));
                 }
             }
         }
         Ok(())
+    }
+}
+
+struct ActivePeriodicLoop {
+    bytes: Vec<u8>,
+    interval: Duration,
+    next_due: Instant,
+}
+
+type PeriodicSendFn = Arc<dyn Fn(&[u8]) -> Result<(), AppError> + Send + Sync>;
+
+struct PeriodicInner {
+    loops: HashMap<String, ActivePeriodicLoop>,
+    sender: Option<PeriodicSendFn>,
+    generation: u64,
+    shutdown: bool,
+}
+
+struct PeriodicTxManager {
+    state: Arc<(Mutex<PeriodicInner>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Default for PeriodicTxManager {
+    fn default() -> Self {
+        Self {
+            state: Arc::new((
+                Mutex::new(PeriodicInner {
+                    loops: HashMap::new(),
+                    sender: None,
+                    generation: 0,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            worker: Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for PeriodicTxManager {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.state.0.lock() {
+            inner.shutdown = true;
+            inner.loops.clear();
+            inner.sender = None;
+            self.state.1.notify_all();
+        }
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(h) = worker.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl PeriodicTxManager {
+    fn ensure_worker(&self) {
+        let Ok(mut slot) = self.worker.lock() else {
+            return;
+        };
+        if slot.is_some() {
+            return;
+        }
+        let shared = self.state.clone();
+        if let Ok(handle) = thread::Builder::new()
+            .name("seria-periodic-tx".into())
+            .spawn(move || {
+                let (lock, cvar) = &*shared;
+                loop {
+                    let mut due_sends: Vec<(String, Vec<u8>, PeriodicSendFn)> = Vec::new();
+                    {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        while guard.loops.is_empty() && !guard.shutdown {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+
+                        let now = Instant::now();
+                        let mut earliest: Option<Instant> = None;
+                        let sender_opt = guard.sender.clone();
+                        for (id, entry) in guard.loops.iter_mut() {
+                            if now >= entry.next_due {
+                                if let Some(sender) = sender_opt.clone() {
+                                    due_sends.push((id.clone(), entry.bytes.clone(), sender));
+                                }
+                                entry.next_due = now + entry.interval;
+                            }
+                            earliest = Some(match earliest {
+                                Some(cur) => cur.min(entry.next_due),
+                                None => entry.next_due,
+                            });
+                        }
+
+                        if due_sends.is_empty() {
+                            if let Some(deadline) = earliest {
+                                let wait = deadline.saturating_duration_since(Instant::now());
+                                if !wait.is_zero() {
+                                    let _ = cvar.wait_timeout(guard, wait);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    let mut drop_ids: Vec<String> = Vec::new();
+                    let mut disconnected = false;
+                    for (id, bytes, sender) in due_sends {
+                        match sender(&bytes) {
+                            Ok(()) => {}
+                            Err(AppError::NotConnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                            Err(_) => {
+                                drop_ids.push(id);
+                            }
+                        }
+                    }
+
+                    if disconnected || !drop_ids.is_empty() {
+                        if let Ok(mut guard) = lock.lock() {
+                            if disconnected {
+                                guard.loops.clear();
+                                guard.generation = guard.generation.wrapping_add(1);
+                            } else {
+                                for id in drop_ids {
+                                    guard.loops.remove(&id);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        {
+            *slot = Some(handle);
+        }
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.state.0.lock().map(|g| g.generation).unwrap_or(0)
+    }
+
+    fn start(
+        &self,
+        id: String,
+        bytes: Vec<u8>,
+        interval_ms: u64,
+        sender: PeriodicSendFn,
+        expected_gen: u64,
+    ) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.ensure_worker();
+        let interval = Duration::from_millis(interval_ms.max(20));
+        if let Ok(mut guard) = self.state.0.lock() {
+            if guard.shutdown || guard.generation != expected_gen {
+                return;
+            }
+            guard.sender = Some(sender);
+            guard.loops.insert(
+                id,
+                ActivePeriodicLoop {
+                    bytes,
+                    interval,
+                    next_due: Instant::now() + interval,
+                },
+            );
+            self.state.1.notify_all();
+        }
+    }
+
+    fn stop(&self, id: &str) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.loops.remove(id);
+            self.state.1.notify_all();
+        }
+    }
+
+    fn stop_all(&self) {
+        if let Ok(mut guard) = self.state.0.lock() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.loops.clear();
+            self.state.1.notify_all();
+        }
+    }
+
+    fn active_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .state
+            .0
+            .lock()
+            .map(|g| g.loops.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
     }
 }
 
@@ -221,6 +462,9 @@ impl Default for FftConfig {
 }
 
 struct ActiveSession {
+    source_kind: String,
+    endpoint: String,
+    protocol: String,
     stop_flag: Arc<AtomicBool>,
     tx_sink: TxSink,
     join_handle: Option<JoinHandle<()>>,
@@ -228,6 +472,7 @@ struct ActiveSession {
 
 pub struct SessionManager {
     active: Mutex<Option<ActiveSession>>,
+    periodic_tx: PeriodicTxManager,
     analytics_channels: Arc<Mutex<(usize, usize)>>,
     analytics_dirty: Arc<AtomicBool>,
     fft_config: Arc<Mutex<FftConfig>>,
@@ -236,13 +481,14 @@ pub struct SessionManager {
     pub recorder: RecorderManager,
     pub agent_state: Arc<AgentSharedState>,
     agent_server: Mutex<AgentBridgeServer>,
-    app_handle: Mutex<Option<AppHandle>>,
+    ui_emitter: Mutex<Option<Arc<dyn UiEventEmitter>>>,
 }
 
 impl Default for SessionManager {
     fn default() -> Self {
         Self {
             active: Mutex::new(None),
+            periodic_tx: PeriodicTxManager::default(),
             analytics_channels: Arc::new(Mutex::new((0, 1))),
             analytics_dirty: Arc::new(AtomicBool::new(false)),
             fft_config: Arc::new(Mutex::new(FftConfig::default())),
@@ -251,7 +497,7 @@ impl Default for SessionManager {
             recorder: RecorderManager::default(),
             agent_state: Arc::new(AgentSharedState::default()),
             agent_server: Mutex::new(AgentBridgeServer::default()),
-            app_handle: Mutex::new(None),
+            ui_emitter: Mutex::new(None),
         }
     }
 }
@@ -288,8 +534,8 @@ impl AgentHost for SessionManager {
         SessionManager::send_payload(self, payload, mode, line_ending, checksum)
     }
 
-    fn app_handle(&self) -> Option<AppHandle> {
-        self.app_handle.lock().ok().and_then(|g| g.clone())
+    fn ui_emitter(&self) -> Option<Arc<dyn UiEventEmitter>> {
+        self.ui_emitter.lock().ok().and_then(|g| g.clone())
     }
 }
 
@@ -355,9 +601,9 @@ impl SessionManager {
         Ok(())
     }
 
-    pub fn set_app_handle(&self, handle: AppHandle) {
-        if let Ok(mut g) = self.app_handle.lock() {
-            *g = Some(handle);
+    pub fn set_ui_emitter(&self, emitter: Arc<dyn UiEventEmitter>) {
+        if let Ok(mut g) = self.ui_emitter.lock() {
+            *g = Some(emitter);
         }
     }
 
@@ -405,6 +651,7 @@ impl SessionManager {
     }
 
     pub fn disconnect(&self) -> Result<(), AppError> {
+        self.periodic_tx.stop_all();
         let _ = self.recorder.stop_if_active();
         self.agent_state.on_disconnect();
         let mut guard = self
@@ -423,15 +670,19 @@ impl SessionManager {
     pub fn connect(
         &self,
         config: ConnectConfig,
-        on_event: Channel<TelemetryEvent>,
+        on_event: Arc<dyn TelemetrySink>,
     ) -> Result<(), AppError> {
         self.disconnect()?;
 
+        let source_kind = config.source_kind.clone();
+        let endpoint = config.endpoint.clone();
+        let protocol_label = format!("{:?}", config.protocol).to_ascii_lowercase();
+
         self.agent_state.on_connect(ConnectionSnapshot {
             connected: true,
-            source_kind: config.source_kind.clone(),
-            endpoint: config.endpoint.clone(),
-            protocol: format!("{:?}", config.protocol).to_ascii_lowercase(),
+            source_kind: source_kind.clone(),
+            endpoint: endpoint.clone(),
+            protocol: protocol_label.clone(),
             baud_rate: config.baud_rate,
             data_bits: config.data_bits,
             parity: config.parity.clone(),
@@ -548,9 +799,38 @@ impl SessionManager {
                 (TxSink::Tcp(tx_slot), h)
             }
             "tcp_client" => {
-                let stream = TcpStream::connect(&config.endpoint).map_err(|e| {
+                let addrs: Vec<SocketAddr> = config
+                    .endpoint
+                    .to_socket_addrs()
+                    .map_err(|e| {
+                        self.agent_state.on_disconnect();
+                        AppError::Message(format!("TCP 地址解析失败 ({}): {e}", config.endpoint))
+                    })?
+                    .collect();
+                if addrs.is_empty() {
                     self.agent_state.on_disconnect();
-                    AppError::Message(format!("TCP 连接失败 ({}): {e}", config.endpoint))
+                    return Err(AppError::Message(format!(
+                        "TCP 地址解析结果为空 ({})",
+                        config.endpoint
+                    )));
+                }
+                let mut connected_stream: Option<TcpStream> = None;
+                let mut last_err: Option<std::io::Error> = None;
+                for addr in addrs {
+                    match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                        Ok(s) => {
+                            connected_stream = Some(s);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                let stream = connected_stream.ok_or_else(|| {
+                    self.agent_state.on_disconnect();
+                    let detail = last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "连接超时".into());
+                    AppError::Message(format!("TCP 连接失败 ({}): {detail}", config.endpoint))
                 })?;
                 stream
                     .set_read_timeout(Some(Duration::from_millis(4)))
@@ -580,25 +860,29 @@ impl SessionManager {
             }
             _ => {
                 let usb_fingerprint = find_usb_fingerprint(&config.endpoint);
-                let port = open_configured_serial(&config.endpoint, &config).map_err(|e| {
+                let initial_port = open_configured_serial(
+                    &config.endpoint,
+                    &config,
+                    config.dtr,
+                    config.rts,
+                )
+                .map_err(|e| {
                     self.agent_state.on_disconnect();
                     AppError::from_serial_error(&config.endpoint, e)
                 })?;
-                let rx_port = port.try_clone().map_err(|e| {
-                    self.agent_state.on_disconnect();
-                    AppError::from_serial_error(&config.endpoint, e)
-                })?;
-                let tx_slot = Arc::new(Mutex::new(Some(port)));
-                let tx_slot_rx = tx_slot.clone();
+                let (cmd_tx, cmd_rx) = bounded::<SerialIoCmd>(SERIAL_CMD_QUEUE_CAP);
+                let ready = Arc::new(AtomicBool::new(true));
+                let ready_rx = ready.clone();
 
                 let h = thread::Builder::new()
-                    .name("seria-serial-rx".into())
+                    .name("seria-serial-io".into())
                     .spawn(move || {
                         run_serial_loop(
                             config,
                             usb_fingerprint,
-                            rx_port,
-                            tx_slot_rx,
+                            initial_port,
+                            cmd_rx,
+                            ready_rx,
                             stop_clone,
                             ch_cfg,
                             ch_dirty,
@@ -611,7 +895,7 @@ impl SessionManager {
                         );
                     })
                     .map_err(AppError::Io)?;
-                (TxSink::Serial(tx_slot), h)
+                (TxSink::Serial { cmd_tx, ready }, h)
             }
         };
 
@@ -620,11 +904,26 @@ impl SessionManager {
             .lock()
             .map_err(|_| AppError::Message("Session lock poisoned".into()))?;
         *guard = Some(ActiveSession {
+            source_kind,
+            endpoint,
+            protocol: protocol_label,
             stop_flag,
             tx_sink,
             join_handle: Some(handle),
         });
         Ok(())
+    }
+
+    fn write_raw_bytes(&self, bytes: &[u8]) -> Result<(), AppError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let guard = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Message("Session lock poisoned".into()))?;
+        let session = guard.as_ref().ok_or(AppError::NotConnected)?;
+        session.tx_sink.write_bytes(bytes)
     }
 
     pub fn send_payload(
@@ -635,28 +934,87 @@ impl SessionManager {
         checksum: ChecksumKind,
     ) -> Result<(), AppError> {
         let bytes = build_tx_bytes(&payload, &mode, &line_ending, checksum)?;
-        if bytes.is_empty() {
-            return Ok(());
+        self.write_raw_bytes(&bytes)
+    }
+
+    pub fn start_periodic_tx(self: &Arc<Self>, spec: PeriodicTxSpec) -> Result<(), AppError> {
+        let id = spec.id.trim().to_string();
+        if id.is_empty() {
+            return Err(AppError::Message("定时发包任务 ID 不能为空".into()));
         }
-        let guard = self
-            .active
-            .lock()
-            .map_err(|_| AppError::Message("Session lock poisoned".into()))?;
-        let session = guard.as_ref().ok_or(AppError::NotConnected)?;
-        session.tx_sink.write_bytes(&bytes)
+        let bytes = build_tx_bytes(&spec.payload, &spec.mode, &spec.line_ending, spec.checksum)?;
+        if bytes.is_empty() {
+            return Err(AppError::Message("定时发包内容不能为空".into()));
+        }
+        let expected_gen = self.periodic_tx.current_generation();
+        self.write_raw_bytes(&bytes)?;
+        let weak = Arc::downgrade(self);
+        let sender: PeriodicSendFn = Arc::new(move |data: &[u8]| {
+            let mgr = weak.upgrade().ok_or(AppError::NotConnected)?;
+            mgr.write_raw_bytes(data)
+        });
+        self.periodic_tx
+            .start(id, bytes, spec.interval_ms, sender, expected_gen);
+        Ok(())
+    }
+
+    pub fn stop_periodic_tx(&self, id: &str) -> Result<(), AppError> {
+        self.periodic_tx.stop(id);
+        Ok(())
+    }
+
+    pub fn stop_all_periodic_tx(&self) {
+        self.periodic_tx.stop_all();
+    }
+
+    pub fn active_periodic_tx_ids(&self) -> Vec<String> {
+        self.periodic_tx.active_ids()
     }
 
     pub fn trigger_estop(
         &self,
         payload: Option<String>,
         mode: Option<String>,
+        checksum: Option<ChecksumKind>,
     ) -> Result<(), AppError> {
-        let app = self.app_handle();
-        self.agent_state.lock_by_estop(app.as_ref());
+        self.periodic_tx.stop_all();
+        let emitter = self.ui_emitter();
+        self.agent_state.lock_by_estop(emitter.as_deref());
         let p = payload.unwrap_or_else(|| "ESTOP".to_string());
         let m = mode.unwrap_or_else(|| "text".to_string());
         let le = if m == "text" { "lf" } else { "none" };
-        self.send_payload(p, m, le.to_string(), ChecksumKind::None)
+        let ck = checksum.unwrap_or(ChecksumKind::None);
+        self.send_payload(p, m, le.to_string(), ck)
+    }
+
+    pub fn reset_estop(&self) -> Result<(), AppError> {
+        let emitter = self.ui_emitter();
+        self.agent_state.unlock_estop(emitter.as_deref());
+        Ok(())
+    }
+
+    pub fn get_session_state(&self) -> SessionStateSnapshot {
+        let (connected, source_kind, endpoint, protocol) = match self.active.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(s) => (
+                    true,
+                    s.source_kind.clone(),
+                    s.endpoint.clone(),
+                    s.protocol.clone(),
+                ),
+                None => (false, String::new(), String::new(), String::new()),
+            },
+            Err(_) => (false, String::new(), String::new(), String::new()),
+        };
+        SessionStateSnapshot {
+            connected,
+            source_kind,
+            endpoint,
+            protocol,
+            estop_locked: self.agent_state.is_estop_locked(),
+            active_periodic_ids: self.periodic_tx.active_ids(),
+            recording: self.recorder.status().unwrap_or_default(),
+        }
     }
 
     pub fn send_command(&self, payload: String) -> Result<(), AppError> {
@@ -685,10 +1043,8 @@ pub fn build_tx_bytes(
                     out.push(b'\n');
                 }
             }
-            "crlf" => {
-                if !out.ends_with(b"\r\n") {
-                    out.extend_from_slice(b"\r\n");
-                }
+            "crlf" if !out.ends_with(b"\r\n") => {
+                out.extend_from_slice(b"\r\n");
             }
             _ => {}
         }
@@ -705,6 +1061,8 @@ struct UsbFingerprint {
     vid: u16,
     pid: u16,
     serial_number: Option<String>,
+    interface: Option<u8>,
+    location: Option<Location>,
 }
 
 fn find_usb_fingerprint(port_name: &str) -> Option<UsbFingerprint> {
@@ -716,6 +1074,8 @@ fn find_usb_fingerprint(port_name: &str) -> Option<UsbFingerprint> {
                     vid: usb.vid,
                     pid: usb.pid,
                     serial_number: usb.serial_number,
+                    interface: usb.interface,
+                    location: usb.location,
                 });
             }
         }
@@ -723,26 +1083,74 @@ fn find_usb_fingerprint(port_name: &str) -> Option<UsbFingerprint> {
     None
 }
 
-fn find_matching_port(preferred_name: &str, fp: Option<&UsbFingerprint>) -> Option<String> {
-    let ports = serialport::available_ports().ok()?;
-    if let Some(target_fp) = fp {
-        for p in &ports {
+/// Filters out empty strings and Windows PnP pseudo serial numbers (e.g. `"6"`, `"7"`, `"6&1A2B&0&2"`)
+/// emitted by `serialport` for SN-less USB chips like CH340/CP2102.
+fn is_reliable_serial_number(sn: Option<&str>) -> bool {
+    let Some(s) = sn.map(str::trim) else {
+        return false;
+    };
+    if s.is_empty() || s.contains('&') {
+        return false;
+    }
+    if s.len() <= 2 && s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    true
+}
+
+fn match_port_from_list(
+    preferred_name: &str,
+    fp: Option<&UsbFingerprint>,
+    ports: &[SerialPortInfo],
+) -> Option<String> {
+    // Priority 1: keep exact port name when hardware fingerprint still matches (or non-USB port)
+    if let Some(same_name) = ports.iter().find(|p| p.port_name == preferred_name) {
+        match fp {
+            None => return Some(same_name.port_name.clone()),
+            Some(target) => {
+                if let SerialPortType::UsbPort(usb) = &same_name.port_type {
+                    if usb.vid == target.vid
+                        && usb.pid == target.pid
+                        && usb.interface == target.interface
+                    {
+                        return Some(same_name.port_name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // Priority 2: allow cross-port-name migration ONLY on verified unique SN or exact physical USB location
+    if let Some(target) = fp {
+        let target_sn_ok = is_reliable_serial_number(target.serial_number.as_deref());
+        for p in ports {
             if let SerialPortType::UsbPort(usb) = &p.port_type {
-                let serial_match = match (&target_fp.serial_number, &usb.serial_number) {
+                if usb.vid != target.vid
+                    || usb.pid != target.pid
+                    || usb.interface != target.interface
+                {
+                    continue;
+                }
+                let sn_match = target_sn_ok
+                    && is_reliable_serial_number(usb.serial_number.as_deref())
+                    && usb.serial_number == target.serial_number;
+                let loc_match = match (&target.location, &usb.location) {
                     (Some(a), Some(b)) => a == b,
-                    (None, None) => true,
                     _ => false,
                 };
-                if usb.vid == target_fp.vid && usb.pid == target_fp.pid && serial_match {
+                if sn_match || loc_match {
                     return Some(p.port_name.clone());
                 }
             }
         }
     }
-    ports
-        .into_iter()
-        .find(|p| p.port_name == preferred_name)
-        .map(|p| p.port_name)
+
+    None
+}
+
+fn find_matching_port(preferred_name: &str, fp: Option<&UsbFingerprint>) -> Option<String> {
+    let ports = serialport::available_ports().ok()?;
+    match_port_from_list(preferred_name, fp, &ports)
 }
 
 fn parse_data_bits(bits: u8) -> DataBits {
@@ -778,14 +1186,32 @@ fn parse_flow_control(fc: &str) -> FlowControl {
 fn open_configured_serial(
     port_name: &str,
     config: &ConnectConfig,
+    dtr_override: Option<bool>,
+    rts_override: Option<bool>,
 ) -> Result<Box<dyn serialport::SerialPort>, serialport::Error> {
-    serialport::new(port_name, config.baud_rate)
+    let flow = parse_flow_control(&config.flow_control);
+    let mut builder = serialport::new(port_name, config.baud_rate)
         .data_bits(parse_data_bits(config.data_bits))
         .parity(parse_parity(&config.parity))
         .stop_bits(parse_stop_bits(config.stop_bits))
-        .flow_control(parse_flow_control(&config.flow_control))
-        .timeout(Duration::from_millis(4))
-        .open()
+        .flow_control(flow)
+        .timeout(Duration::from_millis(4));
+
+    if let Some(dtr) = dtr_override {
+        builder = builder.dtr_on_open(dtr);
+    }
+
+    let mut port = builder.open()?;
+
+    if let Some(dtr) = dtr_override {
+        let _ = port.write_data_terminal_ready(dtr);
+    }
+    if flow != FlowControl::Hardware {
+        if let Some(rts) = rts_override {
+            let _ = port.write_request_to_send(rts);
+        }
+    }
+    Ok(port)
 }
 
 struct StreamPipeline {
@@ -844,7 +1270,9 @@ impl StreamPipeline {
             last_emitted_t_ms: None,
             frame_seq: 0,
             batch_t: Vec::with_capacity(64),
-            batch_ch: vec![Vec::with_capacity(64); MAX_STREAM_CHANNELS],
+            batch_ch: (0..MAX_STREAM_CHANNELS)
+                .map(|_| Vec::with_capacity(64))
+                .collect(),
             detected_channels: initial_channels.clamp(1, MAX_STREAM_CHANNELS),
             hex_buf: Vec::with_capacity(1024),
             last_flush: Instant::now(),
@@ -891,7 +1319,7 @@ impl StreamPipeline {
         ref_ch: usize,
         act_ch: usize,
         hex_capture: bool,
-        on_event: &Channel<TelemetryEvent>,
+        on_event: &Arc<dyn TelemetrySink>,
     ) {
         self.bytes_in_window += bytes.len();
         self.agent_state.push_raw_rx(bytes);
@@ -969,7 +1397,7 @@ impl StreamPipeline {
         ch_dirty: &Arc<AtomicBool>,
         fft_cfg: &Arc<Mutex<FftConfig>>,
         fft_dirty: &Arc<AtomicBool>,
-        on_event: &Channel<TelemetryEvent>,
+        on_event: &Arc<dyn TelemetrySink>,
     ) {
         if ch_dirty.swap(false, Ordering::SeqCst) {
             self.analytics = ControlAnalytics::new(2000, 5.0);
@@ -1067,7 +1495,7 @@ fn run_mock_loop(
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
-    on_event: Channel<TelemetryEvent>,
+    on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut plant = MockPlant::new(mode);
     let mut pipeline = StreamPipeline::new(&config, 6, rec_tap, agent_state);
@@ -1125,13 +1553,13 @@ fn run_udp_loop(
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
-    on_event: Channel<TelemetryEvent>,
+    on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; 65_536];
     let start = Instant::now();
 
     let _ = on_event.send(TelemetryEvent::Log {
@@ -1165,7 +1593,9 @@ fn run_udp_loop(
             Ok(_) => {}
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                    || matches!(e.raw_os_error(), Some(10054) | Some(10040)) => {}
             Err(e) => {
                 pipeline.agent_state.on_disconnect();
                 let _ = on_event.send(TelemetryEvent::Disconnected {
@@ -1192,7 +1622,7 @@ fn run_tcp_server_loop(
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
-    on_event: Channel<TelemetryEvent>,
+    on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
@@ -1281,7 +1711,7 @@ fn run_tcp_client_loop(
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
-    on_event: Channel<TelemetryEvent>,
+    on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
@@ -1329,8 +1759,9 @@ fn run_tcp_client_loop(
 fn run_serial_loop(
     config: ConnectConfig,
     usb_fp: Option<UsbFingerprint>,
-    mut port: Box<dyn serialport::SerialPort>,
-    tx_slot: Arc<Mutex<Option<Box<dyn serialport::SerialPort>>>>,
+    initial_port: Box<dyn serialport::SerialPort>,
+    cmd_rx: Receiver<SerialIoCmd>,
+    ready: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     ch_cfg: Arc<Mutex<(usize, usize)>>,
     ch_dirty: Arc<AtomicBool>,
@@ -1339,7 +1770,7 @@ fn run_serial_loop(
     hex_cap: Arc<AtomicBool>,
     rec_tap: RecorderTap,
     agent_state: Arc<AgentSharedState>,
-    on_event: Channel<TelemetryEvent>,
+    on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, agent_state);
     if let Ok(cfg) = fft_cfg.lock() {
@@ -1348,6 +1779,11 @@ fn run_serial_loop(
     let mut read_buf = [0u8; 4096];
     let start = Instant::now();
     let mut active_name = config.endpoint.clone();
+    let mut port: Option<Box<dyn serialport::SerialPort>> = Some(initial_port);
+    let mut desired_dtr = config.dtr;
+    let mut desired_rts = config.rts;
+    let hw_flow = parse_flow_control(&config.flow_control) == FlowControl::Hardware;
+    let mut zero_reads = 0u32;
 
     let _ = on_event.send(TelemetryEvent::Log {
         level: "OK".into(),
@@ -1355,69 +1791,143 @@ fn run_serial_loop(
     });
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let (ref_ch, act_ch) = ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
-        let hc = hex_cap.load(Ordering::Relaxed);
-        match port.read(&mut read_buf) {
-            Ok(n) if n > 0 => {
-                let base_ms = start.elapsed().as_secs_f64() * 1000.0;
-                pipeline.ingest_bytes(&read_buf[..n], base_ms, ref_ch, act_ch, hc, &on_event);
-            }
-            Ok(_) => {}
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => {
-                if !config.auto_reconnect {
-                    pipeline.agent_state.on_disconnect();
-                    let _ = on_event.send(TelemetryEvent::Disconnected {
-                        reason: format!("串口读取中断: {e}"),
-                    });
-                    break;
-                }
+        let mut disconnect_reason: Option<String> = None;
 
-                if let Ok(mut guard) = tx_slot.lock() {
-                    *guard = None;
-                }
-                let _ = on_event.send(TelemetryEvent::Status {
-                    state: "reconnecting".into(),
-                    message: format!("设备断开 ({active_name})，正在等待热插拔重连..."),
-                });
-                let _ = on_event.send(TelemetryEvent::Log {
-                    level: "ERR".into(),
-                    message: format!("Port disconnected ({e}); waiting for USB fingerprint reconnect..."),
-                });
-
-                let mut reconnected = false;
-                while !stop_flag.load(Ordering::Relaxed) {
-                    if let Some(matched) = find_matching_port(&active_name, usb_fp.as_ref()) {
-                        if let Ok(new_port) = open_configured_serial(&matched, &config) {
-                            if let Ok(new_rx) = new_port.try_clone() {
-                                if let Ok(mut guard) = tx_slot.lock() {
-                                    *guard = Some(new_port);
-                                }
-                                port = new_rx;
-                                active_name = matched.clone();
-                                reconnected = true;
-                                let _ = on_event.send(TelemetryEvent::Status {
-                                    state: "connected".into(),
-                                    message: active_name.clone(),
-                                });
+        if let Some(p) = port.as_mut() {
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    SerialIoCmd::Write(bytes) => {
+                        // Avoid blocking flush() (`FlushFileBuffers` can hang on unplugged Win11 USB-CDC).
+                        if let Err(e) = p.write_all(&bytes) {
+                            let _ = on_event.send(TelemetryEvent::Log {
+                                level: "ERR".into(),
+                                message: format!("串口发送失败: {e}"),
+                            });
+                            disconnect_reason = Some(format!("串口写入中断: {e}"));
+                            break;
+                        }
+                    }
+                    SerialIoCmd::SetSignals { dtr, rts } => {
+                        if let Some(v) = dtr {
+                            desired_dtr = Some(v);
+                            if let Err(e) = p.write_data_terminal_ready(v) {
                                 let _ = on_event.send(TelemetryEvent::Log {
-                                    level: "OK".into(),
-                                    message: format!("Auto-reconnected to {active_name}"),
+                                    level: "ERR".into(),
+                                    message: format!("设置 DTR 失败: {e}"),
                                 });
-                                break;
+                            }
+                        }
+                        if let Some(v) = rts {
+                            desired_rts = Some(v);
+                            if !hw_flow {
+                                if let Err(e) = p.write_request_to_send(v) {
+                                    let _ = on_event.send(TelemetryEvent::Log {
+                                        level: "ERR".into(),
+                                        message: format!("设置 RTS 失败: {e}"),
+                                    });
+                                }
                             }
                         }
                     }
-                    thread::sleep(Duration::from_millis(400));
-                }
-
-                if !reconnected {
-                    break;
                 }
             }
         }
+
+        if disconnect_reason.is_none() {
+            let (ref_ch, act_ch) = ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
+            let hc = hex_cap.load(Ordering::Relaxed);
+            if let Some(p) = port.as_mut() {
+                match p.read(&mut read_buf) {
+                    Ok(n) if n > 0 => {
+                        zero_reads = 0;
+                        let base_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        pipeline.ingest_bytes(&read_buf[..n], base_ms, ref_ch, act_ch, hc, &on_event);
+                    }
+                    Ok(_) => {
+                        zero_reads = zero_reads.saturating_add(1);
+                        thread::sleep(Duration::from_millis(2));
+                        if zero_reads >= 5 && p.bytes_to_read().is_err() {
+                            disconnect_reason = Some("串口设备已断开 (EOF/句柄失效)".into());
+                        } else if cfg!(unix) && zero_reads >= 25 {
+                            disconnect_reason = Some("串口对端已挂断 (EOF)".into());
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        zero_reads = 0;
+                    }
+                    Err(e) => {
+                        disconnect_reason = Some(format!("串口读取中断: {e}"));
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = disconnect_reason {
+            // Drop the exclusive serial handle immediately before reconnect polling so
+            // Win11 can tear down the device node and Linux does not shift ttyACM0 -> ttyACM1.
+            port = None;
+            ready.store(false, Ordering::Release);
+            zero_reads = 0;
+
+            if !config.auto_reconnect {
+                pipeline.agent_state.on_disconnect();
+                let _ = on_event.send(TelemetryEvent::Disconnected { reason });
+                break;
+            }
+
+            let _ = on_event.send(TelemetryEvent::Status {
+                state: "reconnecting".into(),
+                message: format!("设备断开 ({active_name})，正在等待热插拔重连..."),
+            });
+            let _ = on_event.send(TelemetryEvent::Log {
+                level: "ERR".into(),
+                message: format!("{reason}; handle released, waiting for USB reconnect..."),
+            });
+
+            let mut reconnected = false;
+            while !stop_flag.load(Ordering::Relaxed) {
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if let SerialIoCmd::SetSignals { dtr, rts } = cmd {
+                        if dtr.is_some() {
+                            desired_dtr = dtr;
+                        }
+                        if rts.is_some() {
+                            desired_rts = rts;
+                        }
+                    }
+                }
+                if let Some(matched) = find_matching_port(&active_name, usb_fp.as_ref()) {
+                    if let Ok(new_port) =
+                        open_configured_serial(&matched, &config, desired_dtr, desired_rts)
+                    {
+                        port = Some(new_port);
+                        ready.store(true, Ordering::Release);
+                        active_name = matched.clone();
+                        reconnected = true;
+                        let _ = on_event.send(TelemetryEvent::Status {
+                            state: "connected".into(),
+                            message: active_name.clone(),
+                        });
+                        let _ = on_event.send(TelemetryEvent::Log {
+                            level: "OK".into(),
+                            message: format!("Auto-reconnected to {active_name}"),
+                        });
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(400));
+            }
+
+            if !reconnected {
+                break;
+            }
+        }
+
         pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &on_event);
     }
+
+    ready.store(false, Ordering::Release);
+    drop(port);
 }
 
 #[cfg(test)]
@@ -1509,6 +2019,8 @@ mod tests {
             auto_reconnect: true,
             regex_pattern: None,
             struct_schema: None,
+            dtr: None,
+            rts: None,
         };
         let mut p = StreamPipeline::new(
             &cfg,
@@ -1522,5 +2034,180 @@ mod tests {
         assert_eq!(t1, 65530.0);
         assert_eq!(t2, 65535.0);
         assert!((t3 - 65541.0).abs() < 1e-6, "expected 65541.0, got {t3}");
+    }
+
+    fn make_usb_port(
+        name: &str,
+        vid: u16,
+        pid: u16,
+        sn: Option<&str>,
+        interface: Option<u8>,
+        location: Option<Location>,
+    ) -> SerialPortInfo {
+        SerialPortInfo {
+            port_name: name.into(),
+            port_type: SerialPortType::UsbPort(serialport::UsbPortInfo {
+                vid,
+                pid,
+                serial_number: sn.map(str::to_string),
+                manufacturer: None,
+                product: None,
+                interface,
+                location,
+            }),
+        }
+    }
+
+    struct NoopSink;
+    impl TelemetrySink for NoopSink {
+        fn send(&self, _event: TelemetryEvent) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn reconnect_matching_guards_snless_and_pseudo_sn_devices() {
+        assert!(!is_reliable_serial_number(None));
+        assert!(!is_reliable_serial_number(Some("")));
+        assert!(!is_reliable_serial_number(Some("6")));
+        assert!(!is_reliable_serial_number(Some("6&1A2B3C&0&2")));
+        assert!(is_reliable_serial_number(Some("STM32-0042ABCDEF")));
+
+        let fp_pseudo = UsbFingerprint {
+            vid: 0x1A86,
+            pid: 0x7523,
+            serial_number: Some("6".into()),
+            interface: None,
+            location: None,
+        };
+        let other_board = vec![make_usb_port("COM5", 0x1A86, 0x7523, Some("6"), None, None)];
+        assert_eq!(
+            match_port_from_list("COM3", Some(&fp_pseudo), &other_board),
+            None
+        );
+
+        let same_name = vec![make_usb_port("COM3", 0x1A86, 0x7523, Some("6"), None, None)];
+        assert_eq!(
+            match_port_from_list("COM3", Some(&fp_pseudo), &same_name),
+            Some("COM3".into())
+        );
+    }
+
+    #[test]
+    fn reconnect_matching_follows_location_real_sn_and_interface() {
+        let loc_a = Location::new("1".into(), vec![1, 2]);
+        let loc_b = Location::new("1".into(), vec![1, 3]);
+        let fp_loc = UsbFingerprint {
+            vid: 0x1A86,
+            pid: 0x7523,
+            serial_number: None,
+            interface: Some(0),
+            location: Some(loc_a.clone()),
+        };
+        let shifted = vec![
+            make_usb_port("/dev/ttyUSB1", 0x1A86, 0x7523, None, Some(0), Some(loc_b)),
+            make_usb_port("/dev/ttyUSB2", 0x1A86, 0x7523, None, Some(0), Some(loc_a)),
+        ];
+        assert_eq!(
+            match_port_from_list("/dev/ttyUSB0", Some(&fp_loc), &shifted),
+            Some("/dev/ttyUSB2".into())
+        );
+
+        let fp_composite = UsbFingerprint {
+            vid: 0x0483,
+            pid: 0x5740,
+            serial_number: Some("REALSN123456".into()),
+            interface: Some(2),
+            location: None,
+        };
+        let composite_ports = vec![
+            make_usb_port("/dev/ttyACM0", 0x0483, 0x5740, Some("REALSN123456"), Some(0), None),
+            make_usb_port("/dev/ttyACM1", 0x0483, 0x5740, Some("REALSN123456"), Some(2), None),
+        ];
+        assert_eq!(
+            match_port_from_list("/dev/ttyACM9", Some(&fp_composite), &composite_ports),
+            Some("/dev/ttyACM1".into())
+        );
+    }
+
+    #[test]
+    fn periodic_tx_manager_repeats_and_stops_cleanly() {
+        let mgr = PeriodicTxManager::default();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        let sender: PeriodicSendFn = Arc::new(move |_bytes: &[u8]| {
+            hits_bg.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+
+        let gen = mgr.current_generation();
+        mgr.start("loop1".into(), b"PING\n".to_vec(), 25, sender, gen);
+        assert_eq!(mgr.active_ids(), vec!["loop1".to_string()]);
+        thread::sleep(Duration::from_millis(95));
+        mgr.stop("loop1");
+        assert!(mgr.active_ids().is_empty());
+        let count_after_stop = hits.load(Ordering::Relaxed);
+        assert!(count_after_stop >= 2, "expected >=2 ticks, got {count_after_stop}");
+
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(hits.load(Ordering::Relaxed), count_after_stop);
+    }
+
+    #[test]
+    fn estop_and_disconnect_clear_periodic_tx_and_reset_unlocks() {
+        let mgr = Arc::new(SessionManager::default());
+        let sink: Arc<dyn TelemetrySink> = Arc::new(NoopSink);
+        let cfg = ConnectConfig {
+            source_kind: "mock".into(),
+            endpoint: "MOCK://demo-6ch-1khz".into(),
+            baud_rate: 921600,
+            data_bits: 8,
+            parity: "none".into(),
+            stop_bits: 1,
+            flow_control: "none".into(),
+            protocol: StreamProtocol::JustFloat,
+            timebase_mode: "fixed_rate".into(),
+            sample_rate_hz: 1000.0,
+            timestamp_channel: 0,
+            auto_reconnect: false,
+            regex_pattern: None,
+            struct_schema: None,
+            dtr: None,
+            rts: None,
+        };
+        mgr.connect(cfg, sink).unwrap();
+        mgr.start_periodic_tx(PeriodicTxSpec {
+            id: "hb".into(),
+            payload: "HB".into(),
+            mode: "text".into(),
+            line_ending: "lf".into(),
+            checksum: ChecksumKind::None,
+            interval_ms: 30,
+        })
+        .unwrap();
+        assert_eq!(mgr.get_session_state().active_periodic_ids, vec!["hb".to_string()]);
+
+        mgr.trigger_estop(Some("ESTOP".into()), Some("text".into()), Some(ChecksumKind::Sum8))
+            .unwrap();
+        let st = mgr.get_session_state();
+        assert!(st.estop_locked);
+        assert!(st.active_periodic_ids.is_empty());
+
+        mgr.reset_estop().unwrap();
+        assert!(!mgr.get_session_state().estop_locked);
+
+        mgr.start_periodic_tx(PeriodicTxSpec {
+            id: "hb2".into(),
+            payload: "HB".into(),
+            mode: "text".into(),
+            line_ending: "lf".into(),
+            checksum: ChecksumKind::None,
+            interval_ms: 30,
+        })
+        .unwrap();
+        mgr.disconnect().unwrap();
+        let st2 = mgr.get_session_state();
+        assert!(!st2.connected);
+        assert!(st2.active_periodic_ids.is_empty());
     }
 }

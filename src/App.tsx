@@ -24,6 +24,7 @@ export function App() {
   const addMarker = useAppStore((s) => s.addMarker);
 
   const initAgentBridge = useAppStore((s) => s.initAgentBridge);
+  const syncBackendSessionState = useAppStore((s) => s.syncBackendSessionState);
   const pendingAgentAction = useAppStore((s) => s.pendingAgentAction);
   const setPendingAgentAction = useAppStore((s) => s.setPendingAgentAction);
   const resolvePendingAgentAction = useAppStore(
@@ -40,36 +41,34 @@ export function App() {
   useEffect(() => {
     void refreshPorts();
     void initAgentBridge();
-  }, [refreshPorts, initAgentBridge]);
+    void syncBackendSessionState();
+  }, [refreshPorts, initAgentBridge, syncBackendSessionState]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
     const unlisteners: (() => void)[] = [];
 
-    const setupListeners = async () => {
-      const u1 = await listen<PendingAgentAction>(
-        "agent-action-request",
-        (ev) => {
-          if (active) setPendingAgentAction(ev.payload);
-        }
-      );
-      const u2 = await listen<{ id: string; val: number }>(
-        "agent-slider-updated",
-        (ev) => {
-          if (active) applyAgentSliderVal(ev.payload.id, ev.payload.val);
-        }
-      );
-      const u3 = await listen<{ level: string; message: string }>(
-        "agent-tx-log",
-        (ev) => {
-          if (active) pushLog(ev.payload.level, ev.payload.message);
-        }
-      );
-      const u4 = await listen("agent-policy-locked", () => {
-        if (active) handleAgentPolicyLocked();
+    const register = async <T,>(
+      event: string,
+      handler: (payload: T) => void
+    ) => {
+      const unlisten = await listen<T>(event, (ev) => {
+        if (active) handler(ev.payload);
       });
-      unlisteners.push(u1, u2, u3, u4);
+      if (!active) {
+        unlisten();
+        return false;
+      }
+      unlisteners.push(unlisten);
+      return true;
+    };
+
+    const setupListeners = async () => {
+      if (!(await register<PendingAgentAction>("agent-action-request", setPendingAgentAction))) return;
+      if (!(await register<{ id: string; val: number }>("agent-slider-updated", (p) => applyAgentSliderVal(p.id, p.val)))) return;
+      if (!(await register<{ level: string; message: string }>("agent-tx-log", (p) => pushLog(p.level, p.message)))) return;
+      await register("agent-policy-locked", () => handleAgentPolicyLocked());
     };
     void setupListeners();
 
@@ -86,6 +85,17 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!import.meta.env.DEV) {
+        const lower = e.key.toLowerCase();
+        const isReload =
+          e.key === "F5" ||
+          ((e.ctrlKey || e.metaKey) && e.shiftKey && lower === "r");
+        const isPrint = (e.ctrlKey || e.metaKey) && lower === "p";
+        if (isReload || isPrint || e.key === "F7") {
+          e.preventDefault();
+          return;
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen(!paletteOpen);
@@ -118,8 +128,20 @@ export function App() {
         void addMarker("marker", "");
       }
     };
+    const onContextMenu = (e: MouseEvent) => {
+      if (import.meta.env.DEV) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag !== "input" && tag !== "textarea" && !target?.isContentEditable) {
+        e.preventDefault();
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("contextmenu", onContextMenu);
+    };
   }, [
     paletteOpen,
     setPaletteOpen,

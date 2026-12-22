@@ -39,7 +39,7 @@ impl JustFloatParser {
                 let ch_count = payload_len / 4;
                 let mut channels = Vec::with_capacity(ch_count);
                 let mut has_nan = false;
-                for chunk in self.buffer[..payload_len].chunks_exact(4) {
+                for chunk in self.buffer[..payload_len].as_chunks::<4>().0 {
                     let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     if !val.is_finite() {
                         has_nan = true;

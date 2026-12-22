@@ -44,6 +44,7 @@ export function StatusBar() {
   const rts = useAppStore((s) => s.rts);
   const toggleDtr = useAppStore((s) => s.toggleDtr);
   const toggleRts = useAppStore((s) => s.toggleRts);
+  const clearEstop = useAppStore((s) => s.clearEstop);
 
   const rxKbps = (rxBytesPerSec / 1024).toFixed(1);
   const isNetwork =
@@ -87,6 +88,17 @@ export function StatusBar() {
           />
           {statusText}
         </span>
+
+        {estopArmed && (
+          <button
+            type="button"
+            onClick={() => void clearEstop()}
+            title="解除 E-STOP 锁定状态（不会自动恢复已停止的定时发包）"
+            className="px-1.5 py-0.2 rounded border border-[var(--danger)]/50 bg-[var(--danger-soft)] text-[10px] font-medium text-[var(--danger)] hover:opacity-90 cursor-pointer"
+          >
+            复位
+          </button>
+        )}
 
         <span className="text-[var(--border-strong)]">|</span>
 
@@ -148,10 +160,13 @@ export function StatusBar() {
           <div className="hidden sm:flex items-center gap-1">
             <button
               type="button"
-              disabled={!connected}
               onClick={() => void toggleDtr()}
-              title="切换 DTR 电平"
-              className="px-1.5 rounded border text-[10px] cursor-pointer disabled:opacity-45"
+              title={
+                connected
+                  ? "切换当前串口 DTR 电平（已按端口记忆）"
+                  : "预设连接时的初始 DTR 电平（已按端口记忆）"
+              }
+              className="px-1.5 rounded border text-[10px] cursor-pointer"
               style={{
                 borderColor: dtr ? "var(--success)" : "var(--border-subtle)",
                 backgroundColor: dtr ? "var(--success-soft)" : "var(--bg-canvas)",
@@ -162,10 +177,16 @@ export function StatusBar() {
             </button>
             <button
               type="button"
-              disabled={!connected}
+              disabled={flowControl === "hardware"}
               onClick={() => void toggleRts()}
-              title="切换 RTS 电平"
-              className="px-1.5 rounded border text-[10px] cursor-pointer disabled:opacity-45"
+              title={
+                flowControl === "hardware"
+                  ? "硬件流控 (RTS/CTS) 模式下 RTS 由驱动接管"
+                  : connected
+                  ? "切换当前串口 RTS 电平（已按端口记忆）"
+                  : "预设连接时的初始 RTS 电平（已按端口记忆）"
+              }
+              className="px-1.5 rounded border text-[10px] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
               style={{
                 borderColor: rts ? "var(--success)" : "var(--border-subtle)",
                 backgroundColor: rts ? "var(--success-soft)" : "var(--bg-canvas)",

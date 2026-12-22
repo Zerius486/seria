@@ -1,14 +1,26 @@
-pub mod agent;
-pub mod analytics;
 pub mod commands;
-pub mod error;
-pub mod protocol;
-pub mod recorder;
-pub mod serial;
 
-use serial::SessionManager;
+use seria_core::serial::{SessionManager, TelemetryEvent};
+use seria_core::{TelemetrySink, UiEventEmitter};
 use std::sync::Arc;
-use tauri::{Manager, RunEvent};
+use tauri::ipc::Channel;
+use tauri::{AppHandle, Emitter, Manager, RunEvent};
+
+struct TauriEventEmitter(AppHandle);
+
+impl UiEventEmitter for TauriEventEmitter {
+    fn emit_event(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.0.emit(event, payload);
+    }
+}
+
+pub struct TauriChannelSink(pub Channel<TelemetryEvent>);
+
+impl TelemetrySink for TauriChannelSink {
+    fn send(&self, event: TelemetryEvent) -> bool {
+        self.0.send(event).is_ok()
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -19,7 +31,7 @@ pub fn run() {
         .manage(manager)
         .setup(|app| {
             let mgr = app.state::<Arc<SessionManager>>();
-            mgr.set_app_handle(app.handle().clone());
+            mgr.set_ui_emitter(Arc::new(TauriEventEmitter(app.handle().clone())));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -32,7 +44,12 @@ pub fn run() {
             commands::set_control_signals,
             commands::send_payload,
             commands::trigger_estop,
+            commands::reset_estop,
             commands::send_command,
+            commands::start_periodic_tx,
+            commands::stop_periodic_tx,
+            commands::stop_all_periodic_tx,
+            commands::get_session_state,
             commands::save_export_file,
             commands::reset_metrics,
             commands::start_recording,

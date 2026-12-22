@@ -1,34 +1,52 @@
-use crate::agent::state::{AgentBridgeConfig, AgentBridgeStatus, WorkspaceSyncPayload};
-use crate::error::AppError;
-use crate::protocol::checksum::ChecksumKind;
-use crate::recorder::{
+use crate::TauriChannelSink;
+use seria_core::agent::state::{AgentBridgeConfig, AgentBridgeStatus, WorkspaceSyncPayload};
+use seria_core::error::AppError;
+use seria_core::protocol::checksum::ChecksumKind;
+use seria_core::recorder::{
     export_mcap_to_csv as do_export_mcap_to_csv, RecordMarker, RecordStartConfig, RecordingStatus,
     RecordingSummary,
 };
-use crate::serial::ports::PortInfo;
-use crate::serial::{ConnectConfig, SessionManager, TelemetryEvent};
+use seria_core::serial::ports::PortInfo;
+use seria_core::serial::{
+    ConnectConfig, PeriodicTxSpec, SessionManager, SessionStateSnapshot, TelemetryEvent,
+};
+use seria_core::TelemetrySink;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::ipc::Channel;
 use tauri::State;
 
-#[tauri::command]
-pub fn list_ports(state: State<'_, Arc<SessionManager>>) -> Result<Vec<PortInfo>, AppError> {
-    state.list_ports()
+async fn run_blocking<T, F>(f: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| AppError::Message(format!("后台任务异常: {e}")))?
 }
 
 #[tauri::command]
-pub fn connect_port(
+pub async fn list_ports(state: State<'_, Arc<SessionManager>>) -> Result<Vec<PortInfo>, AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.list_ports()).await
+}
+
+#[tauri::command]
+pub async fn connect_port(
     config: ConnectConfig,
     on_event: Channel<TelemetryEvent>,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
-    state.connect(config, on_event)
+    let mgr = state.inner().clone();
+    let sink: Arc<dyn TelemetrySink> = Arc::new(TauriChannelSink(on_event));
+    run_blocking(move || mgr.connect(config, sink)).await
 }
 
 #[tauri::command]
-pub fn disconnect_port(state: State<'_, Arc<SessionManager>>) -> Result<(), AppError> {
-    state.disconnect()
+pub async fn disconnect_port(state: State<'_, Arc<SessionManager>>) -> Result<(), AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.disconnect()).await
 }
 
 #[tauri::command]
@@ -56,60 +74,110 @@ pub fn set_hex_capture(enabled: bool, state: State<'_, Arc<SessionManager>>) -> 
 }
 
 #[tauri::command]
-pub fn set_control_signals(
+pub async fn set_control_signals(
     dtr: Option<bool>,
     rts: Option<bool>,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
-    state.set_control_signals(dtr, rts)
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.set_control_signals(dtr, rts)).await
 }
 
 #[tauri::command]
-pub fn send_payload(
+pub async fn send_payload(
     payload: String,
     mode: String,
     line_ending: String,
     checksum: ChecksumKind,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
-    state.send_payload(payload, mode, line_ending, checksum)
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.send_payload(payload, mode, line_ending, checksum)).await
 }
 
 #[tauri::command]
-pub fn trigger_estop(
+pub async fn trigger_estop(
     payload: Option<String>,
     mode: Option<String>,
+    checksum: Option<ChecksumKind>,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
-    state.trigger_estop(payload, mode)
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.trigger_estop(payload, mode, checksum)).await
 }
 
 #[tauri::command]
-pub fn send_command(
+pub async fn reset_estop(state: State<'_, Arc<SessionManager>>) -> Result<(), AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.reset_estop()).await
+}
+
+#[tauri::command]
+pub async fn send_command(
     payload: String,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<(), AppError> {
-    state.send_command(payload)
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.send_command(payload)).await
 }
 
 #[tauri::command]
-pub fn save_export_file(filename: String, content: String) -> Result<String, AppError> {
-    let safe_name = std::path::Path::new(&filename)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("seria_export.txt");
+pub async fn start_periodic_tx(
+    spec: PeriodicTxSpec,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.start_periodic_tx(spec)).await
+}
 
-    let base_dir = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .map(|home| home.join("Downloads"))
-        .unwrap_or_else(|| PathBuf::from("."));
+#[tauri::command]
+pub async fn stop_periodic_tx(
+    id: String,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.stop_periodic_tx(&id)).await
+}
 
-    std::fs::create_dir_all(&base_dir)?;
-    let full_path = base_dir.join(safe_name);
-    std::fs::write(&full_path, content.as_bytes())?;
-    Ok(full_path.to_string_lossy().into_owned())
+#[tauri::command]
+pub async fn stop_all_periodic_tx(state: State<'_, Arc<SessionManager>>) -> Result<(), AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || {
+        mgr.stop_all_periodic_tx();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_session_state(
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<SessionStateSnapshot, AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || Ok(mgr.get_session_state())).await
+}
+
+#[tauri::command]
+pub async fn save_export_file(filename: String, content: String) -> Result<String, AppError> {
+    run_blocking(move || {
+        let safe_name = std::path::Path::new(&filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("seria_export.txt");
+
+        let base_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .map(|home| home.join("Downloads"))
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        std::fs::create_dir_all(&base_dir)?;
+        let full_path = base_dir.join(safe_name);
+        std::fs::write(&full_path, content.as_bytes())?;
+        Ok(full_path.to_string_lossy().into_owned())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -118,16 +186,20 @@ pub fn reset_metrics(state: State<'_, Arc<SessionManager>>) -> Result<(), AppErr
 }
 
 #[tauri::command]
-pub fn start_recording(
+pub async fn start_recording(
     config: RecordStartConfig,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<RecordingStatus, AppError> {
-    state.recorder.start(config)
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.recorder.start(config)).await
 }
 
 #[tauri::command]
-pub fn stop_recording(state: State<'_, Arc<SessionManager>>) -> Result<RecordingSummary, AppError> {
-    state.recorder.stop()
+pub async fn stop_recording(
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<RecordingSummary, AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.recorder.stop()).await
 }
 
 #[tauri::command]
@@ -147,16 +219,17 @@ pub fn get_recording_status(
 }
 
 #[tauri::command]
-pub fn export_mcap_to_csv(mcap_path: String) -> Result<String, AppError> {
-    do_export_mcap_to_csv(&mcap_path, None)
+pub async fn export_mcap_to_csv(mcap_path: String) -> Result<String, AppError> {
+    run_blocking(move || do_export_mcap_to_csv(&mcap_path, None)).await
 }
 
 #[tauri::command]
-pub fn configure_agent_bridge(
+pub async fn configure_agent_bridge(
     config: AgentBridgeConfig,
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<AgentBridgeStatus, AppError> {
-    state.inner().configure_agent_bridge(config)
+    let mgr = state.inner().clone();
+    run_blocking(move || mgr.configure_agent_bridge(config)).await
 }
 
 #[tauri::command]

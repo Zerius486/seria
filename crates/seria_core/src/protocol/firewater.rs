@@ -2,6 +2,7 @@
 /// Supports:
 /// - Plain numeric lines: "1.25, -0.50, 42.0\n" or space/tab separated
 /// - Prefixed lines: "imu: 0.12, -0.34, 9.81\n"
+///
 /// Non-numeric lines are returned as text log lines rather than dropped frames.
 #[derive(Debug, Default)]
 pub struct FireWaterParser {
@@ -60,7 +61,7 @@ fn parse_firewater_line(line: &str) -> Option<Vec<f32>> {
     }
 
     let mut values = Vec::new();
-    for token in payload.split(|c: char| c == ',' || c == ' ' || c == '\t') {
+    for token in payload.split([',', ' ', '\t']) {
         let t = token.trim();
         if t.is_empty() {
             continue;

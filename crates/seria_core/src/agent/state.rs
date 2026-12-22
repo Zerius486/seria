@@ -5,6 +5,7 @@ use crate::recorder::{
     build_telemetry_schema, build_unique_alias_keys, encode_frame_json, escape_csv,
     resolve_sessions_base_dir, utc_now_parts, ChannelMetaInfo, RecordingStatus,
 };
+use crate::UiEventEmitter;
 use crossbeam_channel::{bounded, Sender};
 use mcap::records::MessageHeader;
 use mcap::Writer;
@@ -19,7 +20,6 @@ use std::sync::{
     Mutex, RwLock,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
 
 pub const BACKEND_RING_CAP: usize = 65_536;
 pub const BACKEND_MAX_CHANNELS: usize = 16;
@@ -226,6 +226,7 @@ impl CaptureRing {
         self.metrics = ControlMetrics::default();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_batch(
         &mut self,
         timestamps_ms: &[f64],
@@ -253,8 +254,8 @@ impl CaptureRing {
         for (i, &ts) in timestamps_ms.iter().enumerate() {
             let slot = self.head;
             self.timestamps[slot] = ts;
-            for c in 0..BACKEND_MAX_CHANNELS {
-                self.channels[c][slot] = incoming_ch
+            for (c, ch_buf) in self.channels.iter_mut().enumerate().take(BACKEND_MAX_CHANNELS) {
+                ch_buf[slot] = incoming_ch
                     .get(c)
                     .and_then(|arr| arr.get(i))
                     .copied()
@@ -320,24 +321,13 @@ impl CaptureRing {
     }
 }
 
+#[derive(Default)]
 struct SafetyGate {
     config: AgentBridgeConfig,
     estop_locked: bool,
     last_tx_at: Option<Instant>,
     workspace: WorkspaceSyncPayload,
     pending: Option<PendingApproval>,
-}
-
-impl Default for SafetyGate {
-    fn default() -> Self {
-        Self {
-            config: AgentBridgeConfig::default(),
-            estop_locked: false,
-            last_tx_at: None,
-            workspace: WorkspaceSyncPayload::default(),
-            pending: None,
-        }
-    }
 }
 
 struct PendingApproval {
@@ -684,7 +674,7 @@ impl AgentSharedState {
             }
         };
 
-        let ch_count = ring.detected_channels.max(1).min(BACKEND_MAX_CHANNELS);
+        let ch_count = ring.detected_channels.clamp(1, BACKEND_MAX_CHANNELS);
         let selected: Vec<usize> = match channels {
             Some(list) if !list.is_empty() => list
                 .into_iter()
@@ -860,13 +850,13 @@ impl AgentSharedState {
                 .ring
                 .read()
                 .map_err(|_| AppError::Message("Capture ring lock poisoned".into()))?;
-            let ch_n = ring.detected_channels.max(1).min(BACKEND_MAX_CHANNELS);
+            let ch_n = ring.detected_channels.clamp(1, BACKEND_MAX_CHANNELS);
             let (slots, _) = ring.collect_indices(last_ms, None);
             let mut out = Vec::with_capacity(slots.len());
             for slot in slots {
                 let mut vals = Vec::with_capacity(ch_n);
-                for c in 0..ch_n {
-                    vals.push(ring.channels[c][slot]);
+                for ch_buf in ring.channels.iter().take(ch_n) {
+                    vals.push(ch_buf[slot]);
                 }
                 out.push((ring.timestamps[slot], vals));
             }
@@ -1106,7 +1096,7 @@ impl AgentSharedState {
     pub fn request_human_approval(
         &self,
         tx: &PreparedTx,
-        app_handle: Option<&AppHandle>,
+        emitter: Option<&dyn UiEventEmitter>,
     ) -> Result<bool, AppError> {
         let id = format!(
             "act_{}_{}",
@@ -1143,8 +1133,11 @@ impl AgentSharedState {
             });
         }
 
-        if let Some(app) = app_handle {
-            let _ = app.emit("agent-action-request", &view);
+        if let Some(em) = emitter {
+            em.emit_event(
+                "agent-action-request",
+                serde_json::to_value(&view).unwrap_or(Value::Null),
+            );
         }
 
         let approved = resp_rx.recv_timeout(Duration::from_secs(60)).unwrap_or(false);
@@ -1181,15 +1174,15 @@ impl AgentSharedState {
         Ok(())
     }
 
-    pub fn mark_tx_executed(&self, tx: &PreparedTx, app_handle: Option<&AppHandle>) {
+    pub fn mark_tx_executed(&self, tx: &PreparedTx, emitter: Option<&dyn UiEventEmitter>) {
         if let Ok(mut gate) = self.gate.lock() {
             gate.last_tx_at = Some(Instant::now());
             if let (Some(sid), Some(val)) = (&tx.slider_id, tx.requested_val) {
                 if let Some(sl) = gate.workspace.sliders.iter_mut().find(|s| &s.id == sid) {
                     sl.val = val;
                 }
-                if let Some(app) = app_handle {
-                    let _ = app.emit(
+                if let Some(em) = emitter {
+                    em.emit_event(
                         "agent-slider-updated",
                         serde_json::json!({ "id": sid, "val": val }),
                     );
@@ -1209,15 +1202,15 @@ impl AgentSharedState {
             )
         };
         self.push_log("INFO", &log_msg);
-        if let Some(app) = app_handle {
-            let _ = app.emit(
+        if let Some(em) = emitter {
+            em.emit_event(
                 "agent-tx-log",
                 serde_json::json!({ "level": "INFO", "message": log_msg }),
             );
         }
     }
 
-    pub fn lock_by_estop(&self, app_handle: Option<&AppHandle>) {
+    pub fn lock_by_estop(&self, emitter: Option<&dyn UiEventEmitter>) {
         if let Ok(mut gate) = self.gate.lock() {
             gate.estop_locked = true;
             gate.config.tx_policy = AgentTxPolicy::Disabled;
@@ -1226,8 +1219,22 @@ impl AgentSharedState {
             }
         }
         self.push_log("ERR", "[AGENT SAFETY] E-STOP triggered -> Agent TX locked");
-        if let Some(app) = app_handle {
-            let _ = app.emit("agent-policy-locked", serde_json::json!({ "locked": true }));
+        if let Some(em) = emitter {
+            em.emit_event("agent-policy-locked", serde_json::json!({ "locked": true }));
         }
+    }
+
+    pub fn unlock_estop(&self, emitter: Option<&dyn UiEventEmitter>) {
+        if let Ok(mut gate) = self.gate.lock() {
+            gate.estop_locked = false;
+        }
+        self.push_log("INFO", "[AGENT SAFETY] E-STOP lock cleared");
+        if let Some(em) = emitter {
+            em.emit_event("agent-policy-locked", serde_json::json!({ "locked": false }));
+        }
+    }
+
+    pub fn is_estop_locked(&self) -> bool {
+        self.gate.lock().map(|g| g.estop_locked).unwrap_or(false)
     }
 }

@@ -131,11 +131,11 @@ pub fn parse_hex_bytes(input: &str) -> Result<Vec<u8>, String> {
     if clean.is_empty() {
         return Ok(Vec::new());
     }
-    if clean.len() % 2 != 0 {
+    if !clean.len().is_multiple_of(2) {
         return Err("HEX 字节长度必须为偶数".into());
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
-    for pair in clean.as_bytes().chunks_exact(2) {
+    for pair in clean.as_bytes().as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|_| "无效的 UTF-8 字符".to_string())?;
         let byte = u8::from_str_radix(s, 16)
             .map_err(|_| format!("无效的十六进制字节: {s}"))?;

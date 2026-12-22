@@ -1875,26 +1875,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libudev"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78b324152da65df7bb95acfcaab55e3097ceaab02fb19b228a9eb74d55f135e0"
-dependencies = [
- "libc",
- "libudev-sys",
-]
-
-[[package]]
-name = "libudev-sys"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c8469b4a23b962c1396b9b451dda50ef5b283e8dd309d69033475fa9b334324"
-dependencies = [
- "libc",
- "pkg-config",
-]
-
-[[package]]
 name = "link-section"
 version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2947,14 +2927,23 @@ dependencies = [
 name = "seria"
 version = "1.2.1"
 dependencies = [
+ "serde",
+ "serde_json",
+ "seria_core",
+ "tauri",
+ "tauri-build",
+]
+
+[[package]]
+name = "seria_core"
+version = "1.2.1"
+dependencies = [
  "crossbeam-channel",
  "mcap",
  "regex",
  "serde",
  "serde_json",
  "serialport",
- "tauri",
- "tauri-build",
  "thiserror 2.0.21",
 ]
 
@@ -2991,7 +2980,6 @@ dependencies = [
  "core-foundation",
  "core-foundation-sys",
  "io-kit-sys",
- "libudev",
  "mach2",
  "nix",
  "scopeguard",

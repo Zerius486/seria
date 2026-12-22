@@ -4,11 +4,13 @@ import type {
   AgentBridgeStatus,
   ChecksumKind,
   ConnectConfig,
+  PeriodicTxSpec,
   PortInfo,
   RecordMarker,
   RecordStartConfig,
   RecordingStatus,
   RecordingSummary,
+  SessionStateSnapshot,
   TelemetryEvent,
 } from "../types/telemetry";
 
@@ -85,9 +87,30 @@ export async function sendPayload(
 
 export async function triggerEstop(
   payload?: string,
-  mode?: "text" | "hex"
+  mode?: "text" | "hex",
+  checksum?: ChecksumKind
 ): Promise<void> {
-  await invoke("trigger_estop", { payload, mode });
+  await invoke("trigger_estop", { payload, mode, checksum });
+}
+
+export async function resetEstop(): Promise<void> {
+  await invoke("reset_estop");
+}
+
+export async function startPeriodicTx(spec: PeriodicTxSpec): Promise<void> {
+  await invoke("start_periodic_tx", { spec });
+}
+
+export async function stopPeriodicTx(id: string): Promise<void> {
+  await invoke("stop_periodic_tx", { id });
+}
+
+export async function stopAllPeriodicTx(): Promise<void> {
+  await invoke("stop_all_periodic_tx");
+}
+
+export async function getSessionState(): Promise<SessionStateSnapshot> {
+  return invoke<SessionStateSnapshot>("get_session_state");
 }
 
 export async function sendCommand(payload: string): Promise<void> {

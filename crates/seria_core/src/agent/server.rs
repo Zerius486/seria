@@ -13,8 +13,8 @@ use std::sync::{
     Arc,
 };
 use std::thread::{self, JoinHandle};
+use crate::UiEventEmitter;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::AppHandle;
 
 const MAX_HTTP_BODY_BYTES: usize = 512 * 1024;
 
@@ -31,7 +31,7 @@ pub trait AgentHost: Send + Sync + 'static {
         line_ending: String,
         checksum: ChecksumKind,
     ) -> Result<(), AppError>;
-    fn app_handle(&self) -> Option<AppHandle>;
+    fn ui_emitter(&self) -> Option<Arc<dyn UiEventEmitter>>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -585,10 +585,10 @@ fn handle_set_slider(params: &Value, host: &dyn AgentHost) -> Result<Value, (i32
         .prepare_slider_tx(name, value, reason)
         .map_err(|e| (-32003, e.to_string()))?;
 
-    let app = host.app_handle();
+    let emitter = host.ui_emitter();
     if policy == AgentTxPolicy::Confirm {
         let approved = state
-            .request_human_approval(&tx, app.as_ref())
+            .request_human_approval(&tx, emitter.as_deref())
             .map_err(|e| (-32003, e.to_string()))?;
         if !approved {
             return Err((-32004, "操作已被人工拒绝或确认超时".into()));
@@ -603,7 +603,7 @@ fn handle_set_slider(params: &Value, host: &dyn AgentHost) -> Result<Value, (i32
     )
     .map_err(|e| (-32000, e.to_string()))?;
 
-    state.mark_tx_executed(&tx, app.as_ref());
+    state.mark_tx_executed(&tx, emitter.as_deref());
     if let Ok(rec) = host.recording_status() {
         if rec.active {
             let _ = host.add_record_marker(
@@ -638,10 +638,10 @@ fn handle_run_command(params: &Value, host: &dyn AgentHost) -> Result<Value, (i3
         .prepare_command_tx(name, reason)
         .map_err(|e| (-32003, e.to_string()))?;
 
-    let app = host.app_handle();
+    let emitter = host.ui_emitter();
     if policy == AgentTxPolicy::Confirm {
         let approved = state
-            .request_human_approval(&tx, app.as_ref())
+            .request_human_approval(&tx, emitter.as_deref())
             .map_err(|e| (-32003, e.to_string()))?;
         if !approved {
             return Err((-32004, "操作已被人工拒绝或确认超时".into()));
@@ -656,7 +656,7 @@ fn handle_run_command(params: &Value, host: &dyn AgentHost) -> Result<Value, (i3
     )
     .map_err(|e| (-32000, e.to_string()))?;
 
-    state.mark_tx_executed(&tx, app.as_ref());
+    state.mark_tx_executed(&tx, emitter.as_deref());
     if let Ok(rec) = host.recording_status() {
         if rec.active {
             let _ = host.add_record_marker(

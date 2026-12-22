@@ -107,6 +107,12 @@ impl FftAnalyzer {
     }
 }
 
+impl Default for FftAnalyzer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn radix2_fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     // Bit-reversal permutation

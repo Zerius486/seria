@@ -115,21 +115,27 @@ function SliderRow({
   );
 }
 
+function parseFinite(raw: string, fallback: number): number {
+  const trimmed = raw.trim();
+  if (trimmed === "") return fallback;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function ControlsWidget() {
   const quickCommands = useAppStore((s) => s.quickCommands);
   const addQuickCommand = useAppStore((s) => s.addQuickCommand);
   const removeQuickCommand = useAppStore((s) => s.removeQuickCommand);
+  const activePeriodicLoops = useAppStore((s) => s.activePeriodicLoops);
+  const togglePeriodicCommand = useAppStore((s) => s.togglePeriodicCommand);
   const customSliders = useAppStore((s) => s.customSliders);
   const addCustomSlider = useAppStore((s) => s.addCustomSlider);
   const updateCustomSlider = useAppStore((s) => s.updateCustomSlider);
   const removeCustomSlider = useAppStore((s) => s.removeCustomSlider);
   const dispatchPayload = useAppStore((s) => s.dispatchPayload);
   const estopSeq = useAppStore((s) => s.estopSeq);
-  const connected = useAppStore((s) => s.connected);
 
   const [tab, setTab] = useState<DeckTab>("commands");
-  const [activeLoops, setActiveLoops] = useState<Record<string, boolean>>({});
-  const timersRef = useRef<Record<string, number>>({});
   const prevEstopSeqRef = useRef(estopSeq);
 
   const [cmdFormOpen, setCmdFormOpen] = useState(false);
@@ -155,44 +161,12 @@ export function ControlsWidget() {
   const lastJoySendRef = useRef(0);
 
   useEffect(() => {
-    return () => {
-      Object.values(timersRef.current).forEach((id) => window.clearInterval(id));
-    };
-  }, []);
-
-  useEffect(() => {
     if (estopSeq !== prevEstopSeqRef.current) {
       prevEstopSeqRef.current = estopSeq;
-      Object.values(timersRef.current).forEach((id) => window.clearInterval(id));
-      timersRef.current = {};
-      setActiveLoops({});
+      joyDragRef.current = false;
+      setJoy({ x: 0, y: 0 });
     }
   }, [estopSeq]);
-
-  useEffect(() => {
-    if (!connected) {
-      Object.values(timersRef.current).forEach((id) => window.clearInterval(id));
-      timersRef.current = {};
-      setActiveLoops({});
-    }
-  }, [connected]);
-
-  const toggleLoop = (id: string) => {
-    const cmd = quickCommands.find((c) => c.id === id);
-    if (!cmd) return;
-    if (timersRef.current[id]) {
-      window.clearInterval(timersRef.current[id]);
-      delete timersRef.current[id];
-      setActiveLoops((prev) => ({ ...prev, [id]: false }));
-      return;
-    }
-    const ms = Math.max(20, cmd.intervalMs || 200);
-    void dispatchPayload(cmd.payload, cmd.mode, cmd.lineEnding, cmd.checksum);
-    timersRef.current[id] = window.setInterval(() => {
-      void dispatchPayload(cmd.payload, cmd.mode, cmd.lineEnding, cmd.checksum);
-    }, ms);
-    setActiveLoops((prev) => ({ ...prev, [id]: true }));
-  };
 
   const sendSliderVal = (s: CustomSliderDef, v: number) => {
     const formatted = s.template
@@ -334,7 +308,7 @@ export function ControlsWidget() {
                       mode: cmdMode,
                       lineEnding: cmdMode === "text" ? "lf" : "none",
                       checksum: cmdChecksum,
-                      intervalMs: Math.max(0, Number(cmdInterval) || 0),
+                      intervalMs: Math.max(0, parseFinite(cmdInterval, 0)),
                     });
                     setCmdName("");
                     setCmdPayload("");
@@ -362,7 +336,7 @@ export function ControlsWidget() {
           ) : (
             <div className="space-y-1.5">
               {quickCommands.map((cmd) => {
-                const running = !!activeLoops[cmd.id];
+                const running = !!activePeriodicLoops[cmd.id];
                 return (
                   <div
                     key={cmd.id}
@@ -387,8 +361,8 @@ export function ControlsWidget() {
                       {cmd.intervalMs > 0 && (
                         <button
                           type="button"
-                          onClick={() => toggleLoop(cmd.id)}
-                          title={`定时循环 (${cmd.intervalMs}ms)`}
+                          onClick={() => void togglePeriodicCommand(cmd)}
+                          title={`后端定时循环 (${cmd.intervalMs}ms)`}
                           className="h-6 px-1.5 inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-num cursor-pointer"
                           style={{
                             color: running ? "var(--success)" : "var(--text-secondary)",
@@ -415,10 +389,6 @@ export function ControlsWidget() {
                       <button
                         type="button"
                         onClick={() => {
-                          if (timersRef.current[cmd.id]) {
-                            window.clearInterval(timersRef.current[cmd.id]);
-                            delete timersRef.current[cmd.id];
-                          }
                           removeQuickCommand(cmd.id);
                         }}
                         className="p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
@@ -482,9 +452,9 @@ export function ControlsWidget() {
                   onClick={() => {
                     const name = slName.trim();
                     if (!name) return;
-                    const min = Number(slMin) || 0;
-                    const max = Number(slMax) || 100;
-                    const step = Math.max(1e-4, Number(slStep) || 1);
+                    const min = parseFinite(slMin, 0);
+                    const max = parseFinite(slMax, 100);
+                    const step = Math.max(1e-4, parseFinite(slStep, 1));
                     const digits = step < 0.1 ? 3 : step < 1 ? 2 : 0;
                     addCustomSlider({
                       id: `sl_${Date.now()}`,
@@ -552,7 +522,7 @@ export function ControlsWidget() {
               type="number"
               step={0.5}
               value={joyScale}
-              onChange={(e) => setJoyScale(Number(e.target.value) || 1)}
+              onChange={(e) => setJoyScale(parseFinite(e.target.value, 1))}
               className="w-14 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] font-num outline-none"
               title="满量程缩放"
             />

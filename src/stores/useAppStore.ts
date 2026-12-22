@@ -8,8 +8,10 @@ import {
   exportMcapToCsv,
   getAgentBridgeStatus,
   getRecordingStatus,
+  getSessionState,
   isTauriRuntime,
   listPorts,
+  resetEstop,
   resetMetrics,
   resolveAgentAction,
   saveExportFile,
@@ -18,7 +20,9 @@ import {
   setFftConfig,
   setHexCapture,
   setMetricsChannels,
+  startPeriodicTx,
   startRecording,
+  stopPeriodicTx,
   stopRecording,
   syncAgentWorkspace,
   triggerEstop,
@@ -134,6 +138,7 @@ interface PersistedWorkspace {
   attitudeBinding: AttitudeBinding;
   estopPayload: string;
   estopMode: "text" | "hex";
+  portSignalPresets?: Record<string, { dtr: boolean; rts: boolean }>;
   sessionsDir: string;
   agentBridgeConfig: AgentBridgeConfig;
   activePreset: PresetId;
@@ -189,6 +194,7 @@ function saveWorkspace(state: AppState) {
       attitudeBinding: state.attitudeBinding,
       estopPayload: state.estopPayload,
       estopMode: state.estopMode,
+      portSignalPresets: state.portSignalPresets,
       sessionsDir: state.sessionsDir,
       agentBridgeConfig: state.agentBridgeConfig,
       activePreset: state.activePreset,
@@ -283,6 +289,8 @@ interface AppState {
   structSchema: StructSchema;
   dtr: boolean;
   rts: boolean;
+  portSignalPresets: Record<string, { dtr: boolean; rts: boolean }>;
+  activePeriodicLoops: Record<string, boolean>;
   estopPayload: string;
   estopMode: "text" | "hex";
 
@@ -394,8 +402,11 @@ interface AppState {
 
   addQuickCommand: (cmd: QuickCommandDef) => void;
   removeQuickCommand: (id: string) => void;
+  togglePeriodicCommand: (cmd: QuickCommandDef) => Promise<void>;
 
   estop: () => Promise<void>;
+  clearEstop: () => Promise<void>;
+  syncBackendSessionState: () => Promise<void>;
   dispatchPayload: (
     payload: string,
     mode: "text" | "hex",
@@ -462,6 +473,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   structSchema: persisted.structSchema ?? DEFAULT_STRUCT_SCHEMA,
   dtr: false,
   rts: false,
+  portSignalPresets: persisted.portSignalPresets ?? {},
+  activePeriodicLoops: {},
   estopPayload: persisted.estopPayload ?? "ESTOP",
   estopMode: persisted.estopMode ?? "text",
 
@@ -661,9 +674,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (sourceKind === "serial") {
         const hw = ports.filter((p) => p.portType !== "mock");
         const exists = hw.some((p) => p.name === selectedPort);
+        const nextPort = exists ? selectedPort : hw[0]?.name ?? "";
+        const preset = nextPort ? get().portSignalPresets[nextPort] : undefined;
         set({
           ports,
-          selectedPort: exists ? selectedPort : hw[0]?.name ?? "",
+          selectedPort: nextPort,
+          ...(preset ? { dtr: preset.dtr, rts: preset.rts } : {}),
         });
       } else {
         set({ ports });
@@ -673,7 +689,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  setSelectedPort: (selectedPort) => set({ selectedPort }),
+  setSelectedPort: (selectedPort) => {
+    const preset = get().portSignalPresets[selectedPort];
+    if (preset) {
+      set({ selectedPort, dtr: preset.dtr, rts: preset.rts });
+    } else {
+      set({ selectedPort });
+    }
+  },
 
   setBaudRate: (baudRate) => {
     set({ baudRate });
@@ -742,6 +765,11 @@ export const useAppStore = create<AppState>((set, get) => ({
           autoReconnect: state.autoReconnect,
           regexPattern: state.regexPattern || undefined,
           structSchema: state.structSchema,
+          dtr: state.sourceKind === "serial" ? state.dtr : undefined,
+          rts:
+            state.sourceKind === "serial" && state.flowControl !== "hardware"
+              ? state.rts
+              : undefined,
         },
         (ev) => {
           if (ev.kind === "batch") {
@@ -780,6 +808,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               connected: false,
               reconnecting: false,
               recording: false,
+              activePeriodicLoops: {},
               frameRateHz: 0,
               renderFps: 0,
               rxBytesPerSec: 0,
@@ -816,6 +845,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         recordingFrames: 0,
         recordingMarkers: 0,
         recordingElapsedMs: 0,
+        activePeriodicLoops: {},
+        estopArmed: false,
         frameRateHz: 0,
         renderFps: 0,
         rxBytesPerSec: 0,
@@ -844,7 +875,13 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   toggleDtr: async () => {
     const next = !get().dtr;
-    set({ dtr: next });
+    const port = get().selectedPort;
+    const presets = { ...get().portSignalPresets };
+    if (port && get().sourceKind === "serial") {
+      presets[port] = { dtr: next, rts: get().rts };
+    }
+    set({ dtr: next, portSignalPresets: presets });
+    saveWorkspace(get());
     if (get().connected && isTauriRuntime()) {
       try {
         await setControlSignals(next, undefined);
@@ -855,8 +892,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   toggleRts: async () => {
+    if (get().flowControl === "hardware") return;
     const next = !get().rts;
-    set({ rts: next });
+    const port = get().selectedPort;
+    const presets = { ...get().portSignalPresets };
+    if (port && get().sourceKind === "serial") {
+      presets[port] = { dtr: get().dtr, rts: next };
+    }
+    set({ rts: next, portSignalPresets: presets });
+    saveWorkspace(get());
     if (get().connected && isTauriRuntime()) {
       try {
         await setControlSignals(undefined, next);
@@ -1158,16 +1202,62 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   removeQuickCommand: (id) => {
+    if (get().activePeriodicLoops[id] && isTauriRuntime()) {
+      void stopPeriodicTx(id).catch(() => {});
+    }
+    const nextLoops = { ...get().activePeriodicLoops };
+    delete nextLoops[id];
     set({
       quickCommands: get().quickCommands.filter((c) => c.id !== id),
+      activePeriodicLoops: nextLoops,
     });
     saveWorkspace(get());
     syncAgentWorkspaceNow(get());
   },
 
+  togglePeriodicCommand: async (cmd) => {
+    const running = !!get().activePeriodicLoops[cmd.id];
+    if (running) {
+      if (isTauriRuntime()) {
+        try {
+          await stopPeriodicTx(cmd.id);
+        } catch (err) {
+          get().pushLog("ERR", String(err));
+        }
+      }
+      set({
+        activePeriodicLoops: { ...get().activePeriodicLoops, [cmd.id]: false },
+      });
+      return;
+    }
+
+    if (!get().connected || !isTauriRuntime()) {
+      get().pushLog("ERR", "请先连接数据源再启动定时循环发包");
+      return;
+    }
+
+    const intervalMs = Math.max(20, Math.round(cmd.intervalMs || 200));
+    try {
+      await startPeriodicTx({
+        id: cmd.id,
+        payload: cmd.payload,
+        mode: cmd.mode,
+        lineEnding: cmd.lineEnding,
+        checksum: cmd.checksum,
+        intervalMs,
+      });
+      set({
+        activePeriodicLoops: { ...get().activePeriodicLoops, [cmd.id]: true },
+      });
+      get().pushLog("OK", `Periodic TX started: ${cmd.name} (${intervalMs}ms)`);
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+    }
+  },
+
   estop: async () => {
     const { estopPayload, estopMode, connected, pushLog, estopSeq } = get();
-    set({ estopArmed: true, estopSeq: estopSeq + 1 });
+    set({ estopArmed: true, estopSeq: estopSeq + 1, activePeriodicLoops: {} });
     if (connected && isTauriRuntime()) {
       try {
         await triggerEstop(estopPayload, estopMode);
@@ -1177,6 +1267,45 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } else {
       pushLog("ERR", "E-STOP triggered (not connected)");
+    }
+  },
+
+  clearEstop: async () => {
+    set({ estopArmed: false });
+    if (isTauriRuntime()) {
+      try {
+        await resetEstop();
+        const status = await getAgentBridgeStatus();
+        set({ agentBridgeStatus: status });
+      } catch (err) {
+        get().pushLog("ERR", String(err));
+      }
+    }
+    get().pushLog("INFO", "E-STOP cleared");
+  },
+
+  syncBackendSessionState: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const snap = await getSessionState();
+      if (snap.connected && !get().connected) {
+        await disconnectPort();
+        get().pushLog(
+          "INFO",
+          `检测到页面重载前的残留会话 (${snap.endpoint || snap.sourceKind})，已自动安全断开`
+        );
+      }
+      const nextLoops: Record<string, boolean> = {};
+      for (const id of snap.activePeriodicIds) {
+        if (!snap.connected) continue;
+        nextLoops[id] = true;
+      }
+      set({
+        estopArmed: snap.estopLocked,
+        activePeriodicLoops: snap.connected && get().connected ? nextLoops : {},
+      });
+    } catch {
+      // ignore startup sync failure
     }
   },
 

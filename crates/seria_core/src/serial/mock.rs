@@ -47,7 +47,7 @@ impl MockPlant {
             MockMode::StepDemo6Ch => {
                 let cycle_t = t % 2.4;
                 let ch0 = if cycle_t < 0.2 { 0.0 } else { 45.0 };
-                let ext_dist = if cycle_t >= 1.15 && cycle_t < 1.32 {
+                let ext_dist = if (1.15..1.32).contains(&cycle_t) {
                     -1800.0
                 } else {
                     0.0

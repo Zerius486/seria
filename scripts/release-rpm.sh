@@ -7,7 +7,11 @@ cd "$ROOT_DIR"
 echo "==> Building Tauri RPM bundle"
 pnpm tauri build --bundles rpm
 
-RPM_DIR="src-tauri/target/release/bundle/rpm"
+if [[ -d "target/release/bundle/rpm" ]]; then
+    RPM_DIR="target/release/bundle/rpm"
+else
+    RPM_DIR="src-tauri/target/release/bundle/rpm"
+fi
 RPM_PATH="$(ls -1t "$RPM_DIR"/seria-*.rpm | head -n 1)"
 if [[ -z "$RPM_PATH" || ! -f "$RPM_PATH" ]]; then
     echo "Error: generated RPM not found in $RPM_DIR" >&2

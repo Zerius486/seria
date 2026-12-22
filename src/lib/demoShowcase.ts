@@ -463,11 +463,15 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
 
   if (scene === "workbench") {
     const pid = buildPidDataset();
+    const wbLayout = PRESET_LAYOUTS.standard.map((x) => ({ ...x }));
     document.documentElement.dataset.theme = theme;
     useAppStore.setState({
       theme,
       activePreset: "standard",
-      layout: PRESET_LAYOUTS.standard.map((x) => ({ ...x })),
+      layout: wbLayout,
+      tabs: [{ id: "tab_main", title: "主工作台", preset: "standard", layout: wbLayout }],
+      activeTabId: "tab_main",
+      replay: { active: false, dataset: null, playing: false, speed: 1, cursorMs: 0, durationMs: 0 },
       connected: true,
       connecting: false,
       reconnecting: false,
@@ -544,16 +548,20 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
   } else if (scene === "analysis") {
     const imu = buildImuDataset();
     refreshFft = imu.fft;
+    const analysisLayout = [
+      { i: "scope_1", x: 0, y: 0, w: 16, h: 13, minW: 8, minH: 6 },
+      { i: "attitude", x: 16, y: 0, w: 8, h: 10, minW: 6, minH: 7 },
+      { i: "fft", x: 0, y: 13, w: 16, h: 12, minW: 8, minH: 6 },
+      { i: "metrics", x: 16, y: 10, w: 8, h: 15, minW: 6, minH: 7 },
+    ];
     document.documentElement.dataset.theme = theme;
     useAppStore.setState({
       theme,
       activePreset: "analysis",
-      layout: [
-        { i: "scope_1", x: 0, y: 0, w: 16, h: 13, minW: 8, minH: 6 },
-        { i: "attitude", x: 16, y: 0, w: 8, h: 10, minW: 6, minH: 7 },
-        { i: "fft", x: 0, y: 13, w: 16, h: 12, minW: 8, minH: 6 },
-        { i: "metrics", x: 16, y: 10, w: 8, h: 15, minW: 6, minH: 7 },
-      ],
+      layout: analysisLayout,
+      tabs: [{ id: "tab_main", title: "频谱姿态", preset: "analysis", layout: analysisLayout }],
+      activeTabId: "tab_main",
+      replay: { active: false, dataset: null, playing: false, speed: 1, cursorMs: 0, durationMs: 0 },
       connected: true,
       connecting: false,
       reconnecting: false,
@@ -626,16 +634,20 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
     tailSample = imu.channels.map((c) => c[SAMPLE_COUNT - 1]);
   } else {
     const pid = buildPidDataset();
+    const ctrlLayout = [
+      { i: "scope_1", x: 0, y: 0, w: 14, h: 13, minW: 8, minH: 6 },
+      { i: "scope_2", x: 0, y: 13, w: 14, h: 12, minW: 8, minH: 5 },
+      { i: "controls", x: 14, y: 0, w: 10, h: 15, minW: 6, minH: 7 },
+      { i: "terminal", x: 14, y: 15, w: 10, h: 10, minW: 6, minH: 5 },
+    ];
     document.documentElement.dataset.theme = theme;
     useAppStore.setState({
       theme,
       activePreset: "standard",
-      layout: [
-        { i: "scope_1", x: 0, y: 0, w: 14, h: 13, minW: 8, minH: 6 },
-        { i: "scope_2", x: 0, y: 13, w: 14, h: 12, minW: 8, minH: 5 },
-        { i: "controls", x: 14, y: 0, w: 10, h: 15, minW: 6, minH: 7 },
-        { i: "terminal", x: 14, y: 15, w: 10, h: 10, minW: 6, minH: 5 },
-      ],
+      layout: ctrlLayout,
+      tabs: [{ id: "tab_main", title: "调参工作台", preset: "standard", layout: ctrlLayout }],
+      activeTabId: "tab_main",
+      replay: { active: false, dataset: null, playing: false, speed: 1, cursorMs: 0, durationMs: 0 },
       connected: true,
       connecting: false,
       reconnecting: false,

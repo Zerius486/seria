@@ -428,6 +428,8 @@ function StackedLane({
   );
 }
 
+const DEFAULT_SCOPE_CHANNELS = [0, 1, 2];
+
 export function WaveformWidget({
   scopeId,
   syncKey = "seria-sync-1",
@@ -461,7 +463,10 @@ export function WaveformWidget({
   const channelAliases = useAppStore((s) => s.channelAliases);
   const channelUnits = useAppStore((s) => s.channelUnits);
   const derivedChannels = useAppStore((s) => s.derivedChannels);
-  const boundChannels = useAppStore((s) => s.scopeBindings[scopeId]);
+  const boundChannels =
+    useAppStore(
+      (s) => s.widgets[scopeId]?.scopeChannels ?? s.scopeBindings[scopeId]
+    ) ?? DEFAULT_SCOPE_CHANNELS;
   const toggleScopeChannel = useAppStore((s) => s.toggleScopeChannel);
   const saveExport = useAppStore((s) => s.saveExport);
 

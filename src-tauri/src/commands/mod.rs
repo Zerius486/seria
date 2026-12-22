@@ -4,8 +4,8 @@ use seria_core::analytics::derived::DerivedChannelDef;
 use seria_core::error::AppError;
 use seria_core::protocol::checksum::ChecksumKind;
 use seria_core::recorder::{
-    export_mcap_to_csv as do_export_mcap_to_csv, RecordMarker, RecordStartConfig, RecordingStatus,
-    RecordingSummary,
+    export_mcap_to_csv as do_export_mcap_to_csv, load_replay_file as do_load_replay_file,
+    RecordMarker, RecordStartConfig, RecordingStatus, RecordingSummary, ReplayDataset,
 };
 use seria_core::serial::ports::PortInfo;
 use seria_core::serial::{
@@ -186,22 +186,35 @@ pub async fn get_session_state(
 }
 
 #[tauri::command]
-pub async fn save_export_file(filename: String, content: String) -> Result<String, AppError> {
+pub async fn save_export_file(
+    filename: String,
+    content: String,
+    target_path: Option<String>,
+) -> Result<String, AppError> {
     run_blocking(move || {
-        let safe_name = std::path::Path::new(&filename)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("seria_export.txt");
+        let full_path = if let Some(raw) = target_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(raw);
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            p
+        } else {
+            let safe_name = std::path::Path::new(&filename)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("seria_export.txt");
 
-        let base_dir = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .map(|home| home.join("Downloads"))
-            .unwrap_or_else(|| PathBuf::from("."));
+            let base_dir = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .map(|home| home.join("Downloads"))
+                .unwrap_or_else(|| PathBuf::from("."));
 
-        std::fs::create_dir_all(&base_dir)?;
-        let full_path = base_dir.join(safe_name);
+            std::fs::create_dir_all(&base_dir)?;
+            base_dir.join(safe_name)
+        };
+
         std::fs::write(&full_path, content.as_bytes())?;
         Ok(full_path.to_string_lossy().into_owned())
     })
@@ -249,6 +262,14 @@ pub fn get_recording_status(
 #[tauri::command]
 pub async fn export_mcap_to_csv(mcap_path: String) -> Result<String, AppError> {
     run_blocking(move || do_export_mcap_to_csv(&mcap_path, None)).await
+}
+
+#[tauri::command]
+pub async fn load_replay_file(
+    path: String,
+    max_frames: Option<usize>,
+) -> Result<ReplayDataset, AppError> {
+    run_blocking(move || do_load_replay_file(&path, max_frames)).await
 }
 
 #[tauri::command]

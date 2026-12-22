@@ -1,7 +1,10 @@
 import { useState } from "react";
-import { Check, Copy, Download, Plus, ShieldAlert, Trash2, Upload, X } from "lucide-react";
+import { Check, Copy, Download, FolderOpen, Plus, ShieldAlert, Trash2, Upload, X } from "lucide-react";
 import { CustomSelect, type SelectOption } from "./ui/CustomSelect";
 import { Switch } from "./ui/Switch";
+import { t } from "../lib/i18n";
+import { isTauriRuntime, pickDirectoryPath } from "../lib/ipc";
+import { MAX_DERIVED_CHANNELS, MAX_RAW_CHANNELS } from "../lib/telemetryBus";
 import { useAppStore } from "../stores/useAppStore";
 import type {
   AgentTxPolicy,
@@ -92,6 +95,8 @@ const DERIVED_OP_OPTIONS: SelectOption[] = [
 export function SettingsModal() {
   const open = useAppStore((s) => s.settingsOpen);
   const setOpen = useAppStore((s) => s.setSettingsOpen);
+  const locale = useAppStore((s) => s.locale);
+  const setLocale = useAppStore((s) => s.setLocale);
 
   const timebaseMode = useAppStore((s) => s.timebaseMode);
   const sampleRateHz = useAppStore((s) => s.sampleRateHz);
@@ -131,6 +136,7 @@ export function SettingsModal() {
   const updateAgentBridgeConfig = useAppStore((s) => s.updateAgentBridgeConfig);
   const [importMsg, setImportMsg] = useState<string | null>(null);
   const [mcpCopied, setMcpCopied] = useState(false);
+  const [showAll64, setShowAll64] = useState(false);
 
   if (!open) return null;
 
@@ -185,7 +191,7 @@ export function SettingsModal() {
   };
 
   const addDerived = () => {
-    for (let id = 0; id < 4; id++) {
+    for (let id = 0; id < MAX_DERIVED_CHANNELS; id++) {
       if (!derivedChannels.some((d) => d.id === id)) {
         upsertDerivedChannel({
           id,
@@ -229,29 +235,29 @@ export function SettingsModal() {
         <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
           <div className="flex items-center gap-3">
             <span className="text-sm font-semibold text-[var(--text-primary)]">
-              工作区与协议配置
+              {t(locale, "settings.title")}
             </span>
             <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
               {(
                 [
-                  { id: "protocol", label: "协议拆包" },
-                  { id: "timebase", label: "时基与连接" },
-                  { id: "channels", label: "通道与派生" },
-                  { id: "agent", label: "Agent 桥接" },
-                  { id: "profile", label: "工程档案" },
+                  { id: "protocol", label: t(locale, "settings.tabProtocol") },
+                  { id: "timebase", label: t(locale, "settings.tabTimebase") },
+                  { id: "channels", label: t(locale, "settings.tabChannels") },
+                  { id: "agent", label: t(locale, "settings.tabAgent") },
+                  { id: "profile", label: t(locale, "settings.tabProfile") },
                 ] as const
-              ).map((t) => (
+              ).map((item) => (
                 <button
-                  key={t.id}
+                  key={item.id}
                   type="button"
-                  onClick={() => setTab(t.id)}
+                  onClick={() => setTab(item.id)}
                   className="px-2.5 py-1 rounded-[4px] cursor-pointer transition"
                   style={{
-                    backgroundColor: tab === t.id ? "var(--bg-elevated)" : "transparent",
-                    color: tab === t.id ? "var(--text-primary)" : "var(--text-muted)",
+                    backgroundColor: tab === item.id ? "var(--bg-elevated)" : "transparent",
+                    color: tab === item.id ? "var(--text-primary)" : "var(--text-muted)",
                   }}
                 >
-                  {t.label}
+                  {item.label}
                 </button>
               ))}
             </div>
@@ -530,13 +536,29 @@ export function SettingsModal() {
                 <div className="text-[11px] text-[var(--text-muted)]">
                   留空默认写入 <code className="font-terminal">~/SeriaSessions</code>，按日期与时间戳自动建目录并生成 meta.json。
                 </div>
-                <input
-                  type="text"
-                  value={sessionsDir}
-                  onChange={(e) => setTimebaseConfig({ sessionsDir: e.target.value })}
-                  placeholder="~/SeriaSessions"
-                  className="w-full px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-xs outline-none focus:border-[var(--border-strong)]"
-                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={sessionsDir}
+                    onChange={(e) => setTimebaseConfig({ sessionsDir: e.target.value })}
+                    placeholder="~/SeriaSessions"
+                    className="flex-1 min-w-0 px-2.5 py-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-terminal text-xs outline-none focus:border-[var(--border-strong)]"
+                  />
+                  {isTauriRuntime() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void pickDirectoryPath(sessionsDir).then((dir) => {
+                          if (dir) setTimebaseConfig({ sessionsDir: dir });
+                        });
+                      }}
+                      className="h-[30px] inline-flex items-center gap-1 px-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer shrink-0"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>{t(locale, "common.browse")}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between">
@@ -584,31 +606,45 @@ export function SettingsModal() {
           {tab === "channels" && (
             <div className="space-y-4">
               <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-2">
-                <div className="font-medium text-[var(--text-primary)]">
-                  物理通道别名与物理单位 (可选，随录包与 CSV 导出)
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-medium text-[var(--text-primary)]">
+                    物理通道别名与物理单位 (可选，随录包与 CSV 导出，最多 {MAX_RAW_CHANNELS} 通道)
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAll64((v) => !v)}
+                    className="px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                  >
+                    {showAll64
+                      ? t(locale, "settings.collapse16")
+                      : t(locale, "settings.expand64")}
+                  </button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {Array.from({ length: channelCount }, (_, i) => (
-                    <div key={i} className="flex items-center gap-1.5">
-                      <span className="w-8 font-num text-[11px] text-[var(--text-muted)] shrink-0">
-                        CH{i}
-                      </span>
-                      <input
-                        type="text"
-                        value={channelAliases[i] ?? ""}
-                        onChange={(e) => setChannelAlias(i, e.target.value)}
-                        placeholder={`CH${i} 别名`}
-                        className="flex-1 min-w-0 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs outline-none"
-                      />
-                      <input
-                        type="text"
-                        value={channelUnits[i] ?? ""}
-                        onChange={(e) => setChannelUnit(i, e.target.value)}
-                        placeholder="单位"
-                        className="w-20 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
-                      />
-                    </div>
-                  ))}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-64 overflow-y-auto pr-0.5">
+                  {Array.from(
+                    { length: showAll64 ? MAX_RAW_CHANNELS : Math.min(MAX_RAW_CHANNELS, Math.max(channelCount, 16)) },
+                    (_, i) => (
+                      <div key={i} className="flex items-center gap-1.5">
+                        <span className="w-9 font-num text-[11px] text-[var(--text-muted)] shrink-0">
+                          CH{i}
+                        </span>
+                        <input
+                          type="text"
+                          value={channelAliases[i] ?? ""}
+                          onChange={(e) => setChannelAlias(i, e.target.value)}
+                          placeholder={`CH${i} 别名`}
+                          className="flex-1 min-w-0 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={channelUnits[i] ?? ""}
+                          onChange={(e) => setChannelUnit(i, e.target.value)}
+                          placeholder="单位"
+                          className="w-20 px-2 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-card)] font-num text-xs outline-none"
+                        />
+                      </div>
+                    )
+                  )}
                 </div>
               </div>
 
@@ -616,7 +652,7 @@ export function SettingsModal() {
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="font-medium text-[var(--text-primary)]">
-                      虚拟派生通道 (V0 ~ V3)
+                      虚拟派生通道 (V0 ~ V{MAX_DERIVED_CHANNELS - 1})
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
                       免改下位机固件，实时计算差值 A-B、数值微分 dA/dt 或三轴矢量模长
@@ -625,7 +661,7 @@ export function SettingsModal() {
                   <button
                     type="button"
                     onClick={addDerived}
-                    disabled={derivedChannels.length >= 4}
+                    disabled={derivedChannels.length >= MAX_DERIVED_CHANNELS}
                     className="h-7 inline-flex items-center gap-1 px-2.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] disabled:opacity-40 cursor-pointer"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -663,7 +699,7 @@ export function SettingsModal() {
                     <input
                       type="number"
                       min={0}
-                      max={15}
+                      max={MAX_RAW_CHANNELS - 1}
                       value={d.chA}
                       onChange={(e) => upsertDerivedChannel({ ...d, chA: Number(e.target.value) || 0 })}
                       className="w-12 px-1.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs"
@@ -673,7 +709,7 @@ export function SettingsModal() {
                       <input
                         type="number"
                         min={0}
-                        max={15}
+                        max={MAX_RAW_CHANNELS - 1}
                         value={d.chB}
                         onChange={(e) => upsertDerivedChannel({ ...d, chB: Number(e.target.value) || 0 })}
                         className="w-12 px-1.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs"
@@ -684,7 +720,7 @@ export function SettingsModal() {
                       <input
                         type="number"
                         min={0}
-                        max={15}
+                        max={MAX_RAW_CHANNELS - 1}
                         value={d.chC}
                         onChange={(e) => upsertDerivedChannel({ ...d, chC: Number(e.target.value) || 0 })}
                         className="w-12 px-1.5 py-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs"
@@ -846,41 +882,73 @@ export function SettingsModal() {
           )}
 
           {tab === "profile" && (
-            <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-3">
-              <div className="font-medium text-[var(--text-primary)]">
-                工程配置文件 (.seria.json)
+            <div className="space-y-3">
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] flex items-center justify-between">
+                <div className="font-medium text-[var(--text-primary)]">
+                  {t(locale, "settings.language")}
+                </div>
+                <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] p-0.5 text-[11px] font-medium">
+                  <button
+                    type="button"
+                    onClick={() => setLocale("zh-CN")}
+                    className="px-2.5 py-1 rounded cursor-pointer"
+                    style={{
+                      backgroundColor: locale === "zh-CN" ? "var(--bg-elevated)" : "transparent",
+                      color: locale === "zh-CN" ? "var(--text-primary)" : "var(--text-muted)",
+                    }}
+                  >
+                    简体中文
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLocale("en-US")}
+                    className="px-2.5 py-1 rounded cursor-pointer"
+                    style={{
+                      backgroundColor: locale === "en-US" ? "var(--bg-elevated)" : "transparent",
+                      color: locale === "en-US" ? "var(--text-primary)" : "var(--text-muted)",
+                    }}
+                  >
+                    English
+                  </button>
+                </div>
               </div>
-              <div className="text-[11px] text-[var(--text-muted)]">
-                导出当前画布布局、协议设置、通道别名、自定义指令与滑块，便于按不同硬件项目归档或分享。
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleExportProfile()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer"
-                  style={{
-                    backgroundColor: "var(--primary)",
-                    color: "var(--primary-fg)",
-                  }}
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>导出 .seria.json</span>
-                </button>
 
-                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-medium cursor-pointer">
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>导入配置</span>
-                  <input
-                    type="file"
-                    accept=".json,.seria.json"
-                    onChange={handleImportFile}
-                    className="hidden"
-                  />
-                </label>
+              <div className="p-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] space-y-3">
+                <div className="font-medium text-[var(--text-primary)]">
+                  工程配置文件 (.seria.json)
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  {t(locale, "settings.portableNote")}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleExportProfile()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: "var(--primary)",
+                      color: "var(--primary-fg)",
+                    }}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>导出 .seria.json</span>
+                  </button>
+
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-medium cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>导入配置</span>
+                    <input
+                      type="file"
+                      accept=".json,.seria.json"
+                      onChange={handleImportFile}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                {importMsg && (
+                  <div className="text-[11px] text-[var(--success)]">{importMsg}</div>
+                )}
               </div>
-              {importMsg && (
-                <div className="text-[11px] text-[var(--success)]">{importMsg}</div>
-              )}
             </div>
           )}
         </div>

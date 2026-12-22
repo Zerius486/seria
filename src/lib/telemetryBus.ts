@@ -1,14 +1,14 @@
 import type uPlot from "uplot";
 import type { DerivedChannelDef, FftFrame } from "../types/telemetry";
 
-export const MAX_RAW_CHANNELS = 16;
-export const MAX_DERIVED_CHANNELS = 4;
+export const MAX_RAW_CHANNELS = 64;
+export const MAX_DERIVED_CHANNELS = 8;
 export const TOTAL_CHANNELS = MAX_RAW_CHANNELS + MAX_DERIVED_CHANNELS;
 export const RING_CAPACITY = 262144;
 const HEX_RING_CAPACITY = 65536;
 
 export function getChannelColorVar(idx: number): string {
-  return `--ch-${idx % 8}`;
+  return `--ch-${idx % 16}`;
 }
 
 export function getChannelLabel(
@@ -50,9 +50,9 @@ export interface ChannelRangeStats {
 
 class TelemetryBus {
   private timestamps = new Float64Array(RING_CAPACITY);
-  private channels = Array.from(
+  private channels: (Float64Array | null)[] = Array.from(
     { length: TOTAL_CHANNELS },
-    () => new Float64Array(RING_CAPACITY)
+    () => null
   );
   private head = 0;
   private count = 0;
@@ -60,6 +60,15 @@ class TelemetryBus {
   private lastRawForDeriv = new Float64Array(MAX_RAW_CHANNELS);
   private lastTsSec = 0;
   private hasPrevDeriv = false;
+
+  private ensureChannel(idx: number): Float64Array {
+    let arr = this.channels[idx];
+    if (!arr) {
+      arr = new Float64Array(RING_CAPACITY);
+      this.channels[idx] = arr;
+    }
+    return arr;
+  }
 
   private listeners = new Set<() => void>();
   private fftListeners = new Set<(frame: FftFrame | null) => void>();
@@ -125,18 +134,46 @@ class TelemetryBus {
       incomingDerived.every((arr) => arr.length >= timestampsMs.length);
 
     const len = timestampsMs.length;
+    const rawLimit = Math.min(
+      MAX_RAW_CHANNELS,
+      Math.max(channelCount, incomingChannels.length)
+    );
+    const activeRaw: number[] = [];
+    for (let c = 0; c < rawLimit; c++) {
+      if (incomingChannels[c] && incomingChannels[c].length > 0) {
+        this.ensureChannel(c);
+        activeRaw.push(c);
+      }
+    }
+    const activeDerivedIds: number[] = [];
+    if (useBackendDerived) {
+      for (let d = 0; d < MAX_DERIVED_CHANNELS; d++) {
+        if (incomingDerived![d] && incomingDerived![d].length > 0) {
+          this.ensureChannel(MAX_RAW_CHANNELS + d);
+          activeDerivedIds.push(d);
+        }
+      }
+    } else {
+      for (const def of this.derivedDefs) {
+        if (def.enabled && def.id >= 0 && def.id < MAX_DERIVED_CHANNELS) {
+          this.ensureChannel(MAX_RAW_CHANNELS + def.id);
+          activeDerivedIds.push(def.id);
+        }
+      }
+    }
+
     for (let i = 0; i < len; i++) {
       const slot = this.head;
       const tsSec = timestampsMs[i] / 1000.0;
       const dt = this.hasPrevDeriv ? Math.max(1e-4, tsSec - this.lastTsSec) : 0.001;
       this.timestamps[slot] = tsSec;
 
-      for (let c = 0; c < MAX_RAW_CHANNELS; c++) {
-        this.channels[c][slot] = incomingChannels[c]?.[i] ?? 0;
+      for (const c of activeRaw) {
+        this.channels[c]![slot] = incomingChannels[c]?.[i] ?? 0;
       }
 
-      // Prefer backend-evaluated derived channels V0..V3 -> slots 16..19 so frontend matches FFT/metrics.
-      for (let d = 0; d < MAX_DERIVED_CHANNELS; d++) {
+      // Prefer backend-evaluated derived channels V0..V7 -> slots 64..71 so frontend matches FFT/metrics.
+      for (const d of activeDerivedIds) {
         let val = 0;
         if (useBackendDerived) {
           val = incomingDerived![d]?.[i] ?? 0;
@@ -158,11 +195,11 @@ class TelemetryBus {
             }
           }
         }
-        this.channels[MAX_RAW_CHANNELS + d][slot] = Number.isFinite(val) ? val : 0;
+        this.channels[MAX_RAW_CHANNELS + d]![slot] = Number.isFinite(val) ? val : 0;
       }
 
-      for (let c = 0; c < MAX_RAW_CHANNELS; c++) {
-        this.lastRawForDeriv[c] = this.channels[c][slot];
+      for (const c of activeRaw) {
+        this.lastRawForDeriv[c] = this.channels[c]![slot];
       }
       this.lastTsSec = tsSec;
       this.hasPrevDeriv = true;
@@ -177,6 +214,65 @@ class TelemetryBus {
     if (!this.paused) {
       this.scheduleNotify();
     }
+  }
+
+  loadReplaySlice(
+    timestampsMs: number[],
+    incomingChannels: number[][],
+    channelCount: number,
+    upToExclusive: number
+  ) {
+    const end = Math.max(0, Math.min(timestampsMs.length, upToExclusive));
+    this.head = 0;
+    this.count = 0;
+    this.sampleSeq = 0;
+    this.hasPrevDeriv = false;
+    this.pausedAnchorSec = null;
+    if (channelCount > 0 && channelCount <= MAX_RAW_CHANNELS) {
+      this.detectedChannels = channelCount;
+    }
+    const chLimit = Math.min(MAX_RAW_CHANNELS, Math.max(channelCount, incomingChannels.length));
+    for (let c = 0; c < chLimit; c++) {
+      if (incomingChannels[c]?.length) {
+        this.ensureChannel(c);
+      }
+    }
+    const start = Math.max(0, end - RING_CAPACITY);
+    for (let i = start; i < end; i++) {
+      const slot = this.head;
+      const tsSec = timestampsMs[i] / 1000.0;
+      const dt = this.hasPrevDeriv ? Math.max(1e-4, tsSec - this.lastTsSec) : 0.001;
+      this.timestamps[slot] = tsSec;
+      for (let c = 0; c < chLimit; c++) {
+        const dst = this.channels[c];
+        if (dst) dst[slot] = incomingChannels[c]?.[i] ?? 0;
+      }
+      for (const def of this.derivedDefs) {
+        if (!def.enabled || def.id < 0 || def.id >= MAX_DERIVED_CHANNELS) continue;
+        const dst = this.ensureChannel(MAX_RAW_CHANNELS + def.id);
+        const a = this.channels[def.chA]?.[slot] ?? 0;
+        const b = this.channels[def.chB]?.[slot] ?? 0;
+        const c = this.channels[def.chC]?.[slot] ?? 0;
+        let val = 0;
+        if (def.op === "diff") val = a - b;
+        else if (def.op === "deriv") {
+          const prevA = this.hasPrevDeriv ? this.lastRawForDeriv[def.chA] ?? a : a;
+          val = (a - prevA) / dt;
+        } else if (def.op === "norm3") {
+          val = Math.hypot(a, b, c);
+        }
+        dst[slot] = Number.isFinite(val) ? val : 0;
+      }
+      for (let c = 0; c < chLimit; c++) {
+        this.lastRawForDeriv[c] = this.channels[c]?.[slot] ?? 0;
+      }
+      this.lastTsSec = tsSec;
+      this.hasPrevDeriv = true;
+      this.head = (slot + 1) % RING_CAPACITY;
+      if (this.count < RING_CAPACITY) this.count += 1;
+      this.sampleSeq += 1;
+    }
+    this.scheduleNotify();
   }
 
   pushFft(frame: FftFrame) {
@@ -212,7 +308,76 @@ class TelemetryBus {
   getLatestValues(): number[] {
     if (this.count === 0) return new Array(TOTAL_CHANNELS).fill(0);
     const lastSlot = (this.head - 1 + RING_CAPACITY) % RING_CAPACITY;
-    return this.channels.map((ch) => ch[lastSlot]);
+    return this.channels.map((ch) => (ch ? ch[lastSlot] : 0));
+  }
+
+  getRecentPairs(
+    xCh: number,
+    yCh: number,
+    maxPoints: number,
+    endSec?: number
+  ): { xs: Float64Array; ys: Float64Array; count: number } {
+    if (this.count === 0 || maxPoints <= 0) {
+      return { xs: new Float64Array(0), ys: new Float64Array(0), count: 0 };
+    }
+    const xArr = this.channels[xCh];
+    const yArr = this.channels[yCh];
+    if (!xArr && !yArr) {
+      return { xs: new Float64Array(0), ys: new Float64Array(0), count: 0 };
+    }
+    const oldestOffset = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+    const endLogical =
+      endSec !== undefined
+        ? this.upperBoundLogical(endSec)
+        : this.count - 1;
+    const avail = Math.max(0, endLogical + 1);
+    const take = Math.min(avail, maxPoints);
+    const startLogical = endLogical - take + 1;
+    const xs = new Float64Array(take);
+    const ys = new Float64Array(take);
+    for (let i = 0; i < take; i++) {
+      const slot = (oldestOffset + startLogical + i) % RING_CAPACITY;
+      xs[i] = xArr ? xArr[slot] : 0;
+      ys[i] = yArr ? yArr[slot] : 0;
+    }
+    return { xs, ys, count: take };
+  }
+
+  getRecentChannelSeries(
+    chIdx: number,
+    windowSec: number,
+    maxPoints: number
+  ): { values: number[]; min: number; max: number; latest: number } {
+    if (this.count === 0 || maxPoints <= 0) {
+      return { values: [], min: 0, max: 0, latest: 0 };
+    }
+    const arr = this.channels[chIdx];
+    const oldestOffset = (this.head - this.count + RING_CAPACITY) % RING_CAPACITY;
+    const latestSlot = (this.head - 1 + RING_CAPACITY) % RING_CAPACITY;
+    const latestTs = this.timestamps[latestSlot];
+    const latest = arr ? arr[latestSlot] : 0;
+    if (!arr) {
+      return { values: [0, 0], min: 0, max: 0, latest: 0 };
+    }
+    const startLogical = this.lowerBoundLogical(latestTs - Math.max(0.05, windowSec));
+    const total = Math.max(1, this.count - startLogical);
+    let min = Infinity;
+    let max = -Infinity;
+    const out: number[] = [];
+    const step = total > maxPoints ? total / maxPoints : 1;
+    const nOut = total > maxPoints ? maxPoints : total;
+    for (let i = 0; i < nOut; i++) {
+      const logical = startLogical + Math.min(total - 1, Math.floor(i * step));
+      const v = arr[(oldestOffset + logical) % RING_CAPACITY];
+      out.push(v);
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    if (!Number.isFinite(min) || !Number.isFinite(max)) {
+      min = latest;
+      max = latest;
+    }
+    return { values: out, min, max, latest };
   }
 
   getLatestTimestampSec(): number {

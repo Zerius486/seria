@@ -68,6 +68,15 @@ impl FrameDecoder {
         }
     }
 
+    pub fn take_detected_names(&mut self) -> Option<Vec<String>> {
+        match self {
+            Self::JustFloat(_) | Self::RawData(_) => None,
+            Self::FireWater(p) => p.take_detected_names(),
+            Self::RegexKv(p) => p.take_detected_names(),
+            Self::CustomStruct(p) => p.take_detected_names(),
+        }
+    }
+
     pub fn dropped_frames(&self) -> u64 {
         match self {
             Self::JustFloat(p) => p.dropped_segments,

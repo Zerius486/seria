@@ -86,6 +86,7 @@ pub struct CustomStructParser {
     checksum: ChecksumKind,
     payload_len: usize,
     total_frame_len: usize,
+    names_emitted: bool,
     pub valid_frames: u64,
     pub dropped_segments: u64,
 }
@@ -103,9 +104,29 @@ impl CustomStructParser {
             checksum: schema.checksum,
             payload_len,
             total_frame_len,
+            names_emitted: false,
             valid_frames: 0,
             dropped_segments: 0,
         }
+    }
+
+    pub fn field_names(&self) -> Vec<String> {
+        self.fields
+            .iter()
+            .map(|f| f.name.trim().to_string())
+            .collect()
+    }
+
+    pub fn take_detected_names(&mut self) -> Option<Vec<String>> {
+        if self.names_emitted || self.valid_frames == 0 {
+            return None;
+        }
+        let names = self.field_names();
+        if names.iter().all(|n| n.is_empty()) {
+            return None;
+        }
+        self.names_emitted = true;
+        Some(names)
     }
 
     pub fn push_bytes(&mut self, data: &[u8]) -> Vec<Vec<f32>> {
@@ -247,5 +268,10 @@ mod tests {
         assert!((out[0][0] - 44.82).abs() < 1e-3);
         assert!((out[0][1] + 12.50).abs() < 1e-3);
         assert!(parser.dropped_segments > 0);
+        assert_eq!(
+            parser.take_detected_names(),
+            Some(vec!["ch0".to_string(), "ch1".to_string()])
+        );
+        assert_eq!(parser.take_detected_names(), None);
     }
 }

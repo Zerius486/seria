@@ -4,28 +4,36 @@ import {
   Activity,
   AudioWaveform,
   Box,
+  Compass,
   Gauge,
   GripVertical,
   LayoutGrid,
+  LayoutDashboard,
   Plus,
   SlidersHorizontal,
   Terminal,
   X,
 } from "lucide-react";
+import { t, type I18nKey } from "../lib/i18n";
 import { useAppStore, WIDGET_CATALOG } from "../stores/useAppStore";
 import { WaveformWidget } from "../features/plotter/WaveformWidget";
+import { XyPlotWidget } from "../features/plotter/XyPlotWidget";
+import { StatGaugeWidget } from "../features/analytics/StatGaugeWidget";
 import { MetricsWidget } from "../features/analytics/MetricsWidget";
 import { FftWidget } from "../features/fft/FftWidget";
 import { AttitudeWidget } from "../features/attitude/AttitudeWidget";
 import { ControlsWidget } from "../features/controls/ControlsWidget";
 import { TerminalWidget } from "../features/terminal/TerminalWidget";
-import type { WidgetId } from "../types/telemetry";
+import type { WidgetInstance, WidgetKind } from "../types/telemetry";
 
-function WidgetHeaderIcon({ id }: { id: WidgetId }) {
-  switch (id) {
-    case "scope_1":
-    case "scope_2":
+function WidgetHeaderIcon({ kind }: { kind: WidgetKind }) {
+  switch (kind) {
+    case "scope":
       return <Activity className="w-3.5 h-3.5 text-[var(--text-primary)] shrink-0" />;
+    case "xy_plot":
+      return <Compass className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
+    case "stat_gauge":
+      return <LayoutDashboard className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
     case "metrics":
       return <Gauge className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
     case "fft":
@@ -39,12 +47,25 @@ function WidgetHeaderIcon({ id }: { id: WidgetId }) {
   }
 }
 
-function renderWidgetBody(id: WidgetId) {
-  switch (id) {
-    case "scope_1":
-      return <WaveformWidget scopeId="scope_1" />;
-    case "scope_2":
-      return <WaveformWidget scopeId="scope_2" />;
+function inferKind(id: string, instance?: WidgetInstance): WidgetKind {
+  if (instance) return instance.kind;
+  if (id.startsWith("xy")) return "xy_plot";
+  if (id.startsWith("gauge")) return "stat_gauge";
+  if (id.startsWith("scope")) return "scope";
+  if (id === "metrics" || id === "fft" || id === "attitude" || id === "controls" || id === "terminal") {
+    return id;
+  }
+  return "scope";
+}
+
+function renderWidgetBody(id: string, kind: WidgetKind) {
+  switch (kind) {
+    case "scope":
+      return <WaveformWidget scopeId={id} />;
+    case "xy_plot":
+      return <XyPlotWidget widgetId={id} />;
+    case "stat_gauge":
+      return <StatGaugeWidget widgetId={id} />;
     case "metrics":
       return <MetricsWidget />;
     case "fft":
@@ -62,9 +83,12 @@ export function GridCanvas() {
   const { width, containerRef, mounted } = useContainerWidth({
     initialWidth: 1280,
   });
+  const locale = useAppStore((s) => s.locale);
+  const activeTabId = useAppStore((s) => s.activeTabId);
   const layout = useAppStore((s) => s.layout);
+  const widgets = useAppStore((s) => s.widgets);
   const setLayout = useAppStore((s) => s.setLayout);
-  const addWidget = useAppStore((s) => s.addWidget);
+  const addWidgetInstance = useAppStore((s) => s.addWidgetInstance);
   const removeWidget = useAppStore((s) => s.removeWidget);
   const [interacting, setInteracting] = useState(false);
 
@@ -82,22 +106,22 @@ export function GridCanvas() {
           </div>
           <div className="text-center space-y-1">
             <div className="text-sm font-medium text-[var(--text-primary)]">
-              空白工作区画布
+              {t(locale, "canvas.emptyTitle")}
             </div>
             <div className="text-xs text-[var(--text-muted)]">
-              按需添加以下组件，所有卡片支持 24 列网格吸附拖拽与自由缩放
+              {t(locale, "canvas.emptyDesc")}
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-center gap-2 max-w-xl">
             {WIDGET_CATALOG.map((w) => (
               <button
-                key={w.id}
+                key={w.kind}
                 type="button"
-                onClick={() => addWidget(w.id)}
+                onClick={() => addWidgetInstance(w.kind)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-elevated)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition"
               >
                 <Plus className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-                <span>{w.title}</span>
+                <span>{locale === "en-US" ? w.titleEn : w.title}</span>
               </button>
             ))}
           </div>
@@ -105,6 +129,7 @@ export function GridCanvas() {
       ) : (
         mounted && (
           <GridLayout
+            key={activeTabId}
             width={width}
             layout={layout}
             gridConfig={{
@@ -130,8 +155,21 @@ export function GridCanvas() {
             onResizeStop={() => setInteracting(false)}
           >
             {layout.map((item) => {
-              const id = item.i as WidgetId;
-              const meta = WIDGET_CATALOG.find((w) => w.id === id);
+              const instance = widgets[item.i];
+              const kind = inferKind(item.i, instance);
+              const meta = WIDGET_CATALOG.find((w) => w.kind === kind);
+              const fallbackTitle = meta
+                ? locale === "en-US"
+                  ? meta.titleEn
+                  : meta.title
+                : t(locale, `widget.${kind}` as I18nKey);
+              const displayTitle =
+                locale === "en-US"
+                  ? meta?.multiInstance
+                    ? `${meta.titleEn} (${item.i.replace(/^.*?_/, "#")})`
+                    : fallbackTitle
+                  : instance?.title || fallbackTitle;
+
               return (
                 <div
                   key={item.i}
@@ -140,9 +178,9 @@ export function GridCanvas() {
                   <div className="widget-drag-handle h-8 flex items-center justify-between gap-2 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/70 cursor-grab active:cursor-grabbing select-none shrink-0">
                     <div className="flex items-center gap-2 min-w-0">
                       <GripVertical className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-40 group-hover/card:opacity-100 transition shrink-0" />
-                      <WidgetHeaderIcon id={id} />
+                      <WidgetHeaderIcon kind={kind} />
                       <span className="text-xs font-medium truncate text-[var(--text-primary)]">
-                        {meta?.title ?? item.i}
+                        {displayTitle}
                       </span>
                     </div>
 
@@ -152,8 +190,8 @@ export function GridCanvas() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => removeWidget(id)}
-                        title="关闭此控件"
+                        onClick={() => removeWidget(item.i)}
+                        title={t(locale, "common.close")}
                         className="p-0.5 rounded hover:bg-[var(--bg-elevated)] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
                       >
                         <X className="w-3.5 h-3.5" />
@@ -162,7 +200,7 @@ export function GridCanvas() {
                   </div>
 
                   <div className="flex-1 min-h-0 p-2.5 overflow-hidden">
-                    {renderWidgetBody(id)}
+                    {renderWidgetBody(item.i, kind)}
                   </div>
                 </div>
               );

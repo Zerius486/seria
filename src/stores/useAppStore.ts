@@ -11,6 +11,8 @@ import {
   getSessionState,
   isTauriRuntime,
   listPorts,
+  loadReplayFile,
+  pickSaveFilePath,
   resetEstop,
   resetMetrics,
   resolveAgentAction,
@@ -28,6 +30,8 @@ import {
   syncAgentWorkspace,
   triggerEstop,
 } from "../lib/ipc";
+import { parseCsvReplayText } from "../lib/replayParser";
+import type { Locale } from "../lib/i18n";
 import { MAX_RAW_CHANNELS, telemetryBus } from "../lib/telemetryBus";
 import type {
   AgentBridgeConfig,
@@ -44,6 +48,8 @@ import type {
   PresetId,
   QuickCommandDef,
   RecordingSummary,
+  ReplayDataset,
+  ReplayState,
   ScopeWidgetId,
   SerialDataBits,
   SerialFlowControl,
@@ -55,19 +61,24 @@ import type {
   StructSchema,
   TimebaseMode,
   WidgetId,
+  WidgetInstance,
+  WidgetKind,
   WidgetMeta,
+  WorkspaceTab,
 } from "../types/telemetry";
 
-const WORKSPACE_STORAGE_KEY = "seria.workspace.v1";
+const WORKSPACE_STORAGE_KEY = "seria.workspace.v2";
+const LEGACY_WORKSPACE_STORAGE_KEY = "seria.workspace.v1";
 
 export const WIDGET_CATALOG: WidgetMeta[] = [
-  { id: "scope_1", title: "示波器 #1", minW: 8, minH: 6, defaultW: 16, defaultH: 12 },
-  { id: "scope_2", title: "示波器 #2", minW: 8, minH: 5, defaultW: 16, defaultH: 13 },
-  { id: "metrics", title: "实时指标统计", minW: 6, minH: 7, defaultW: 8, defaultH: 16 },
-  { id: "fft", title: "实时 FFT 频谱", minW: 8, minH: 6, defaultW: 12, defaultH: 10 },
-  { id: "attitude", title: "3D 姿态指示", minW: 6, minH: 7, defaultW: 8, defaultH: 10 },
-  { id: "controls", title: "指令与参数发送台", minW: 6, minH: 7, defaultW: 8, defaultH: 12 },
-  { id: "terminal", title: "串口终端 / HEX", minW: 6, minH: 5, defaultW: 8, defaultH: 9 },
+  { kind: "scope", title: "示波器", titleEn: "Oscilloscope", minW: 8, minH: 6, defaultW: 16, defaultH: 12, multiInstance: true },
+  { kind: "xy_plot", title: "XY 相平面", titleEn: "XY Phase Plot", minW: 6, minH: 7, defaultW: 10, defaultH: 12, multiInstance: true },
+  { kind: "stat_gauge", title: "数值仪表盘", titleEn: "Stat Gauge", minW: 6, minH: 6, defaultW: 12, defaultH: 10, multiInstance: true },
+  { kind: "metrics", title: "实时指标统计", titleEn: "Control Metrics", minW: 6, minH: 7, defaultW: 8, defaultH: 16 },
+  { kind: "fft", title: "实时 FFT 频谱", titleEn: "FFT Spectrum", minW: 8, minH: 6, defaultW: 12, defaultH: 10 },
+  { kind: "attitude", title: "3D 姿态指示", titleEn: "3D Attitude", minW: 6, minH: 7, defaultW: 8, defaultH: 10 },
+  { kind: "controls", title: "指令与参数发送台", titleEn: "Controls & Sliders", minW: 6, minH: 7, defaultW: 8, defaultH: 12 },
+  { kind: "terminal", title: "串口终端 / HEX", titleEn: "Terminal / HEX", minW: 6, minH: 5, defaultW: 8, defaultH: 9 },
 ];
 
 export const PRESET_LAYOUTS: Record<PresetId, LayoutItem[]> = {
@@ -87,7 +98,123 @@ export const PRESET_LAYOUTS: Record<PresetId, LayoutItem[]> = {
     { i: "fft", x: 0, y: 13, w: 16, h: 12, minW: 8, minH: 6 },
     { i: "metrics", x: 16, y: 13, w: 8, h: 12, minW: 6, minH: 7 },
   ],
+  xy_gauge: [
+    { i: "scope_1", x: 0, y: 0, w: 14, h: 12, minW: 8, minH: 6 },
+    { i: "xy_1", x: 14, y: 0, w: 10, h: 12, minW: 6, minH: 7 },
+    { i: "gauge_1", x: 0, y: 12, w: 16, h: 13, minW: 6, minH: 6 },
+    { i: "controls", x: 16, y: 12, w: 8, h: 13, minW: 6, minH: 7 },
+  ],
   blank: [],
+};
+
+function createDefaultWidgets(
+  scopeBindings?: Record<string, number[]>
+): Record<string, WidgetInstance> {
+  return {
+    scope_1: {
+      id: "scope_1",
+      kind: "scope",
+      title: "示波器 #1",
+      scopeChannels: scopeBindings?.scope_1 ?? [0, 1, 2],
+    },
+    scope_2: {
+      id: "scope_2",
+      kind: "scope",
+      title: "示波器 #2",
+      scopeChannels: scopeBindings?.scope_2 ?? [3, 4, 5],
+    },
+    xy_1: {
+      id: "xy_1",
+      kind: "xy_plot",
+      title: "XY 相平面 #1",
+      xyConfig: {
+        xCh: 0,
+        yCh: 1,
+        trailPoints: 1500,
+        equalAspect: true,
+        showFade: true,
+        lockRange: false,
+      },
+    },
+    gauge_1: {
+      id: "gauge_1",
+      kind: "stat_gauge",
+      title: "数值仪表盘 #1",
+      gaugeConfig: {
+        cards: [
+          { ch: 0, digits: 2 },
+          { ch: 1, digits: 2 },
+          { ch: 2, digits: 2 },
+          { ch: 3, digits: 2 },
+        ],
+        bitfieldEnabled: false,
+        bitfieldCh: 0,
+        bitLabels: Array.from({ length: 16 }, (_, i) => `B${i}`),
+      },
+    },
+    metrics: { id: "metrics", kind: "metrics" },
+    fft: { id: "fft", kind: "fft" },
+    attitude: { id: "attitude", kind: "attitude" },
+    controls: { id: "controls", kind: "controls" },
+    terminal: { id: "terminal", kind: "terminal" },
+  };
+}
+
+function createDefaultTabs(
+  preset: PresetId = "standard",
+  layout?: LayoutItem[]
+): WorkspaceTab[] {
+  return [
+    {
+      id: "tab_main",
+      title: "主工作台",
+      preset,
+      layout: (layout ?? PRESET_LAYOUTS[preset]).map((x) => ({ ...x })),
+    },
+  ];
+}
+
+function syncScopeBindingsFromWidgets(
+  widgets: Record<string, WidgetInstance>
+): Record<string, number[]> {
+  const out: Record<string, number[]> = {};
+  for (const w of Object.values(widgets)) {
+    if (w.kind === "scope") {
+      out[w.id] = w.scopeChannels ?? [0, 1, 2];
+    }
+  }
+  return out;
+}
+
+function migrateLegacyChannelIndex(idx: number, fromV1: boolean): number {
+  if (fromV1 && idx >= 16 && idx < 20) {
+    return MAX_RAW_CHANNELS + (idx - 16);
+  }
+  return idx;
+}
+
+function findReplayIndex(timestampsMs: number[], targetMs: number): number {
+  if (timestampsMs.length === 0) return 0;
+  let lo = 0;
+  let hi = timestampsMs.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (timestampsMs[mid] <= targetMs) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo;
+}
+
+const EMPTY_REPLAY: ReplayState = {
+  active: false,
+  dataset: null,
+  playing: false,
+  speed: 1,
+  cursorMs: 0,
+  durationMs: 0,
 };
 
 const DEFAULT_STRUCT_SCHEMA: StructSchema = {
@@ -113,6 +240,8 @@ const EMPTY_METRICS: ControlMetrics = {
 };
 
 interface PersistedWorkspace {
+  version?: string;
+  locale: Locale;
   theme: "dark" | "light";
   sourceKind: SourceKind;
   protocol: StreamProtocol;
@@ -145,6 +274,9 @@ interface PersistedWorkspace {
   agentBridgeConfig: AgentBridgeConfig;
   activePreset: PresetId;
   layout: LayoutItem[];
+  tabs?: WorkspaceTab[];
+  activeTabId?: string;
+  widgets?: Record<string, WidgetInstance>;
   customSliders: CustomSliderDef[];
   quickCommands: QuickCommandDef[];
 }
@@ -157,11 +289,93 @@ const DEFAULT_AGENT_BRIDGE_CONFIG: AgentBridgeConfig = {
   minCooldownMs: 300,
 };
 
+function migrateWorkspaceObject(
+  parsed: Partial<PersistedWorkspace>,
+  fromV1: boolean
+): Partial<PersistedWorkspace> {
+  const migrateArr = (arr?: number[]) =>
+    Array.isArray(arr) ? arr.map((x) => migrateLegacyChannelIndex(x, fromV1)) : [];
+
+  const rawBindings: Record<string, number[]> = {};
+  if (parsed.scopeBindings) {
+    for (const [k, v] of Object.entries(parsed.scopeBindings)) {
+      rawBindings[k] = migrateArr(v);
+    }
+  }
+
+  const widgets: Record<string, WidgetInstance> = {
+    ...createDefaultWidgets(rawBindings),
+    ...(parsed.widgets ?? {}),
+  };
+  if (parsed.widgets) {
+    for (const [id, w] of Object.entries(parsed.widgets)) {
+      if (w.kind === "scope" && w.scopeChannels) {
+        widgets[id] = { ...w, scopeChannels: migrateArr(w.scopeChannels) };
+      }
+    }
+  } else {
+    for (const [k, v] of Object.entries(rawBindings)) {
+      widgets[k] = {
+        id: k,
+        kind: "scope",
+        title: k === "scope_1" ? "示波器 #1" : k === "scope_2" ? "示波器 #2" : k,
+        scopeChannels: v,
+      };
+    }
+  }
+
+  const tabs: WorkspaceTab[] =
+    Array.isArray(parsed.tabs) && parsed.tabs.length > 0
+      ? parsed.tabs.map((t) => ({
+          ...t,
+          layout: Array.isArray(t.layout) ? [...t.layout] : [],
+        }))
+      : createDefaultTabs(
+          parsed.activePreset ?? "standard",
+          Array.isArray(parsed.layout) ? parsed.layout : undefined
+        );
+
+  const activeTabId =
+    parsed.activeTabId && tabs.some((t) => t.id === parsed.activeTabId)
+      ? parsed.activeTabId
+      : tabs[0].id;
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+
+  return {
+    ...parsed,
+    locale: parsed.locale === "en-US" ? "en-US" : "zh-CN",
+    metricsRefChannel:
+      parsed.metricsRefChannel !== undefined
+        ? migrateLegacyChannelIndex(parsed.metricsRefChannel, fromV1)
+        : 0,
+    metricsActualChannel:
+      parsed.metricsActualChannel !== undefined
+        ? migrateLegacyChannelIndex(parsed.metricsActualChannel, fromV1)
+        : 1,
+    fftChannel:
+      parsed.fftChannel !== undefined
+        ? migrateLegacyChannelIndex(parsed.fftChannel, fromV1)
+        : 0,
+    tabs,
+    activeTabId,
+    widgets,
+    activePreset: activeTab.preset,
+    layout: [...activeTab.layout],
+    scopeBindings: syncScopeBindingsFromWidgets(widgets),
+  };
+}
+
 function loadWorkspace(): Partial<PersistedWorkspace> {
   try {
-    const raw = localStorage.getItem(WORKSPACE_STORAGE_KEY);
-    if (!raw) return {};
-    return JSON.parse(raw) as Partial<PersistedWorkspace>;
+    const v2 = localStorage.getItem(WORKSPACE_STORAGE_KEY);
+    if (v2) {
+      return migrateWorkspaceObject(JSON.parse(v2) as Partial<PersistedWorkspace>, false);
+    }
+    const v1 = localStorage.getItem(LEGACY_WORKSPACE_STORAGE_KEY);
+    if (v1) {
+      return migrateWorkspaceObject(JSON.parse(v1) as Partial<PersistedWorkspace>, true);
+    }
+    return {};
   } catch {
     return {};
   }
@@ -170,6 +384,8 @@ function loadWorkspace(): Partial<PersistedWorkspace> {
 function saveWorkspace(state: AppState) {
   try {
     const snapshot: PersistedWorkspace = {
+      version: "1.3.0",
+      locale: state.locale,
       theme: state.theme,
       sourceKind: state.sourceKind,
       protocol: state.protocol,
@@ -202,6 +418,9 @@ function saveWorkspace(state: AppState) {
       agentBridgeConfig: state.agentBridgeConfig,
       activePreset: state.activePreset,
       layout: state.layout,
+      tabs: state.tabs,
+      activeTabId: state.activeTabId,
+      widgets: state.widgets,
       customSliders: state.customSliders,
       quickCommands: state.quickCommands,
     };
@@ -266,6 +485,7 @@ function formatNow(): string {
 }
 
 interface AppState {
+  locale: Locale;
   theme: "dark" | "light";
   sourceKind: SourceKind;
   protocol: StreamProtocol;
@@ -330,6 +550,10 @@ interface AppState {
 
   activePreset: PresetId;
   layout: LayoutItem[];
+  tabs: WorkspaceTab[];
+  activeTabId: string;
+  widgets: Record<string, WidgetInstance>;
+  replay: ReplayState;
   snapshots: MetricSnapshot[];
   logs: LogEntry[];
 
@@ -353,6 +577,8 @@ interface AppState {
   resolvePendingAgentAction: (approved: boolean) => Promise<void>;
   applyAgentSliderVal: (id: string, val: number) => void;
   handleAgentPolicyLocked: () => void;
+  setLocale: (locale: Locale) => void;
+  toggleLocale: () => void;
   setTheme: (theme: "dark" | "light") => void;
   toggleTheme: () => void;
   setSourceKind: (kind: SourceKind) => void;
@@ -401,8 +627,24 @@ interface AppState {
 
   applyPreset: (preset: PresetId) => void;
   setLayout: (next: Layout) => void;
-  addWidget: (id: WidgetId) => void;
+  addWidget: (kindOrId: WidgetKind | WidgetId) => void;
+  addWidgetInstance: (kind: WidgetKind) => string | null;
   removeWidget: (id: WidgetId) => void;
+  updateWidgetConfig: (id: WidgetId, partial: Partial<WidgetInstance>) => void;
+
+  setActiveTab: (id: string) => void;
+  addTab: (preset?: PresetId, title?: string) => string;
+  renameTab: (id: string, title: string) => void;
+  duplicateTab: (id: string) => void;
+  closeTab: (id: string) => void;
+
+  openReplayPath: (path: string) => Promise<void>;
+  openReplayCsvText: (text: string, sourcePath: string) => Promise<void>;
+  enterReplay: (dataset: ReplayDataset) => Promise<void>;
+  setReplayPlaying: (playing: boolean) => void;
+  setReplaySpeed: (speed: number) => void;
+  seekReplay: (cursorMs: number) => void;
+  exitReplay: () => void;
 
   toggleScopeChannel: (scopeId: ScopeWidgetId, chIdx: number) => void;
   setMetricsBinding: (refCh: number, actualCh: number) => Promise<void>;
@@ -442,9 +684,21 @@ interface AppState {
 
 const persisted = loadWorkspace();
 const initialDerived = persisted.derivedChannels ?? [];
+const initialWidgets = persisted.widgets ?? createDefaultWidgets(persisted.scopeBindings);
+const initialTabs =
+  persisted.tabs && persisted.tabs.length > 0
+    ? persisted.tabs
+    : createDefaultTabs(persisted.activePreset ?? "standard", persisted.layout);
+const initialActiveTabId =
+  persisted.activeTabId && initialTabs.some((t) => t.id === persisted.activeTabId)
+    ? persisted.activeTabId
+    : initialTabs[0].id;
+const initialActiveTab =
+  initialTabs.find((t) => t.id === initialActiveTabId) ?? initialTabs[0];
 telemetryBus.setDerivedDefs(initialDerived);
 
 export const useAppStore = create<AppState>((set, get) => ({
+  locale: persisted.locale ?? "zh-CN",
   theme: persisted.theme ?? "dark",
   sourceKind: persisted.sourceKind ?? "mock",
   protocol: persisted.protocol ?? "just_float",
@@ -500,10 +754,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   channelAliases: persisted.channelAliases ?? {},
   channelUnits: persisted.channelUnits ?? {},
   derivedChannels: initialDerived,
-  scopeBindings: persisted.scopeBindings ?? {
-    scope_1: [0, 1, 2],
-    scope_2: [3, 4, 5],
-  },
+  scopeBindings: syncScopeBindingsFromWidgets(initialWidgets),
   metricsRefChannel: persisted.metricsRefChannel ?? 0,
   metricsActualChannel: persisted.metricsActualChannel ?? 1,
 
@@ -527,11 +778,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   rxBytesPerSec: 0,
   metrics: EMPTY_METRICS,
 
-  activePreset: persisted.activePreset ?? "standard",
-  layout:
-    persisted.layout && Array.isArray(persisted.layout)
-      ? persisted.layout
-      : PRESET_LAYOUTS.standard.map((x) => ({ ...x })),
+  activePreset: initialActiveTab.preset,
+  layout: initialActiveTab.layout.map((x) => ({ ...x })),
+  tabs: initialTabs,
+  activeTabId: initialActiveTabId,
+  widgets: initialWidgets,
+  replay: EMPTY_REPLAY,
   snapshots: [],
   logs: [
     {
@@ -624,6 +876,17 @@ export const useAppStore = create<AppState>((set, get) => ({
         .then((status) => set({ agentBridgeStatus: status }))
         .catch(() => {});
     }
+  },
+
+  setLocale: (locale) => {
+    set({ locale });
+    saveWorkspace(get());
+  },
+
+  toggleLocale: () => {
+    const next: Locale = get().locale === "zh-CN" ? "en-US" : "zh-CN";
+    set({ locale: next });
+    saveWorkspace(get());
   },
 
   setTheme: (theme) => {
@@ -820,6 +1083,27 @@ export const useAppStore = create<AppState>((set, get) => ({
             telemetryBus.pushFft(ev.frame);
           } else if (ev.kind === "rawHex") {
             telemetryBus.pushRawHex(ev.bytes);
+          } else if (ev.kind === "channelNames") {
+            const curAliases = { ...get().channelAliases };
+            let updated = 0;
+            ev.names.forEach((rawName, idx) => {
+              const name = rawName.trim();
+              if (idx < MAX_RAW_CHANNELS && name && !curAliases[idx]?.trim()) {
+                curAliases[idx] = name;
+                updated += 1;
+              }
+            });
+            if (updated > 0) {
+              set({ channelAliases: curAliases });
+              saveWorkspace(get());
+              syncAgentWorkspaceNow(get());
+              get().pushToast(
+                "info",
+                get().locale === "en-US"
+                  ? `Auto-detected ${updated} channel names`
+                  : `已自动识别 ${updated} 个通道名称`
+              );
+            }
           } else if (ev.kind === "status") {
             if (ev.state === "reconnecting") {
               set({ reconnecting: true });
@@ -1112,29 +1396,132 @@ export const useAppStore = create<AppState>((set, get) => ({
   dismissLastRecording: () => set({ lastRecording: null }),
 
   applyPreset: (preset) => {
+    const nextLayout = PRESET_LAYOUTS[preset].map((x) => ({ ...x }));
+    const { tabs, activeTabId } = get();
+    const nextTabs = tabs.map((tab) =>
+      tab.id === activeTabId ? { ...tab, preset, layout: nextLayout } : tab
+    );
     set({
       activePreset: preset,
-      layout: PRESET_LAYOUTS[preset].map((x) => ({ ...x })),
+      layout: nextLayout,
+      tabs: nextTabs,
     });
     saveWorkspace(get());
   },
 
   setLayout: (next) => {
-    set({ layout: next.map((x) => ({ ...x })) });
+    const copied = next.map((x) => ({ ...x }));
+    const { tabs, activeTabId } = get();
+    const nextTabs = tabs.map((tab) =>
+      tab.id === activeTabId ? { ...tab, layout: copied } : tab
+    );
+    set({ layout: copied, tabs: nextTabs });
     saveWorkspace(get());
   },
 
-  addWidget: (id) => {
-    const { layout } = get();
-    if (layout.some((x) => x.i === id)) return;
-    const meta = WIDGET_CATALOG.find((w) => w.id === id);
-    if (!meta) return;
+  addWidgetInstance: (kind) => {
+    const meta = WIDGET_CATALOG.find((w) => w.kind === kind);
+    if (!meta) return null;
+    const { layout, tabs, activeTabId, widgets } = get();
+
+    let id: string;
+    const nextWidgets = { ...widgets };
+    if (!meta.multiInstance) {
+      if (layout.some((item) => item.i === kind || widgets[item.i]?.kind === kind)) {
+        return null;
+      }
+      id = kind;
+      if (!nextWidgets[id]) {
+        nextWidgets[id] = { id, kind };
+      }
+    } else {
+      const prefix = kind === "xy_plot" ? "xy" : kind === "stat_gauge" ? "gauge" : "scope";
+      const existingCount = Object.values(widgets).filter((w) => w.kind === kind).length;
+      const uid = `${prefix}_${Date.now().toString(36).slice(-4)}${Math.floor(Math.random() * 100)}`;
+      id = uid;
+      const num = existingCount + 1;
+      if (kind === "scope") {
+        nextWidgets[id] = {
+          id,
+          kind,
+          title: `示波器 #${num}`,
+          scopeChannels: [0, 1, 2],
+        };
+      } else if (kind === "xy_plot") {
+        nextWidgets[id] = {
+          id,
+          kind,
+          title: `XY 相平面 #${num}`,
+          xyConfig: {
+            xCh: 0,
+            yCh: 1,
+            trailPoints: 1500,
+            equalAspect: true,
+            showFade: true,
+            lockRange: false,
+          },
+        };
+      } else {
+        nextWidgets[id] = {
+          id,
+          kind,
+          title: `数值仪表盘 #${num}`,
+          gaugeConfig: {
+            cards: [
+              { ch: 0, digits: 2 },
+              { ch: 1, digits: 2 },
+            ],
+            bitfieldEnabled: false,
+            bitfieldCh: 0,
+            bitLabels: Array.from({ length: 16 }, (_, i) => `B${i}`),
+          },
+        };
+      }
+    }
+
     const maxY = layout.reduce((acc, item) => Math.max(acc, item.y + item.h), 0);
+    const nextLayout: LayoutItem[] = [
+      ...layout,
+      {
+        i: id,
+        x: 0,
+        y: maxY,
+        w: meta.defaultW,
+        h: meta.defaultH,
+        minW: meta.minW,
+        minH: meta.minH,
+      },
+    ];
+    const nextTabs = tabs.map((tab) =>
+      tab.id === activeTabId ? { ...tab, layout: nextLayout } : tab
+    );
     set({
-      layout: [
+      widgets: nextWidgets,
+      scopeBindings: syncScopeBindingsFromWidgets(nextWidgets),
+      layout: nextLayout,
+      tabs: nextTabs,
+    });
+    saveWorkspace(get());
+    return id;
+  },
+
+  addWidget: (kindOrId) => {
+    const asKind = WIDGET_CATALOG.find((w) => w.kind === kindOrId)?.kind;
+    if (asKind) {
+      get().addWidgetInstance(asKind);
+      return;
+    }
+    const existing = get().widgets[kindOrId];
+    if (existing) {
+      const { layout, tabs, activeTabId } = get();
+      if (layout.some((x) => x.i === kindOrId)) return;
+      const meta = WIDGET_CATALOG.find((w) => w.kind === existing.kind);
+      if (!meta) return;
+      const maxY = layout.reduce((acc, item) => Math.max(acc, item.y + item.h), 0);
+      const nextLayout: LayoutItem[] = [
         ...layout,
         {
-          i: id,
+          i: kindOrId,
           x: 0,
           y: maxY,
           w: meta.defaultW,
@@ -1142,27 +1529,244 @@ export const useAppStore = create<AppState>((set, get) => ({
           minW: meta.minW,
           minH: meta.minH,
         },
-      ],
+      ];
+      set({
+        layout: nextLayout,
+        tabs: tabs.map((tab) =>
+          tab.id === activeTabId ? { ...tab, layout: nextLayout } : tab
+        ),
+      });
+      saveWorkspace(get());
+    }
+  },
+
+  removeWidget: (id) => {
+    const { layout, tabs, activeTabId } = get();
+    const nextLayout = layout.filter((item) => item.i !== id);
+    const nextTabs = tabs.map((tab) =>
+      tab.id === activeTabId ? { ...tab, layout: nextLayout } : tab
+    );
+    set({ layout: nextLayout, tabs: nextTabs });
+    saveWorkspace(get());
+  },
+
+  updateWidgetConfig: (id, partial) => {
+    const cur = get().widgets[id];
+    if (!cur) return;
+    const nextWidgets: Record<string, WidgetInstance> = {
+      ...get().widgets,
+      [id]: {
+        ...cur,
+        ...partial,
+      },
+    };
+    set({
+      widgets: nextWidgets,
+      scopeBindings: syncScopeBindingsFromWidgets(nextWidgets),
     });
     saveWorkspace(get());
   },
 
-  removeWidget: (id) => {
-    set({ layout: get().layout.filter((item) => item.i !== id) });
+  setActiveTab: (id) => {
+    const target = get().tabs.find((t) => t.id === id);
+    if (!target) return;
+    set({
+      activeTabId: target.id,
+      activePreset: target.preset,
+      layout: target.layout.map((x) => ({ ...x })),
+    });
     saveWorkspace(get());
   },
 
+  addTab: (preset = "standard", title) => {
+    const id = `tab_${Date.now().toString(36)}_${Math.floor(Math.random() * 100)}`;
+    const nextLayout = PRESET_LAYOUTS[preset].map((x) => ({ ...x }));
+    const locale = get().locale;
+    const idx = get().tabs.length + 1;
+    const tabTitle = title?.trim() || (locale === "en-US" ? `Workspace ${idx}` : `工作区 ${idx}`);
+    const newTab: WorkspaceTab = {
+      id,
+      title: tabTitle,
+      preset,
+      layout: nextLayout,
+    };
+    set({
+      tabs: [...get().tabs, newTab],
+      activeTabId: id,
+      activePreset: preset,
+      layout: nextLayout,
+    });
+    saveWorkspace(get());
+    return id;
+  },
+
+  renameTab: (id, title) => {
+    const clean = title.trim();
+    if (!clean) return;
+    set({
+      tabs: get().tabs.map((t) => (t.id === id ? { ...t, title: clean } : t)),
+    });
+    saveWorkspace(get());
+  },
+
+  duplicateTab: (id) => {
+    const src = get().tabs.find((t) => t.id === id);
+    if (!src) return;
+    const newId = `tab_${Date.now().toString(36)}_${Math.floor(Math.random() * 100)}`;
+    const copy: WorkspaceTab = {
+      id: newId,
+      title: `${src.title} (2)`,
+      preset: src.preset,
+      layout: src.layout.map((x) => ({ ...x })),
+    };
+    set({
+      tabs: [...get().tabs, copy],
+      activeTabId: newId,
+      activePreset: copy.preset,
+      layout: copy.layout.map((x) => ({ ...x })),
+    });
+    saveWorkspace(get());
+  },
+
+  closeTab: (id) => {
+    const { tabs, activeTabId } = get();
+    if (tabs.length <= 1) return;
+    const idx = tabs.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    const nextTabs = tabs.filter((t) => t.id !== id);
+    if (activeTabId === id) {
+      const nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)];
+      set({
+        tabs: nextTabs,
+        activeTabId: nextActive.id,
+        activePreset: nextActive.preset,
+        layout: nextActive.layout.map((x) => ({ ...x })),
+      });
+    } else {
+      set({ tabs: nextTabs });
+    }
+    saveWorkspace(get());
+  },
+
+  openReplayPath: async (path) => {
+    try {
+      const ds = await loadReplayFile(path);
+      await get().enterReplay(ds);
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+      get().pushToast("error", "回放加载失败", String(err));
+    }
+  },
+
+  openReplayCsvText: async (text, sourcePath) => {
+    try {
+      const ds = parseCsvReplayText(text, sourcePath);
+      await get().enterReplay(ds);
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+      get().pushToast("error", "CSV 回放解析失败", String(err));
+    }
+  },
+
+  enterReplay: async (dataset) => {
+    if (get().connected) {
+      await get().disconnect();
+      get().pushToast("info", "已断开实时连接并切换至离线回放");
+    }
+    telemetryBus.setPaused(false);
+    telemetryBus.clear();
+
+    const aliases = { ...get().channelAliases };
+    const units = { ...get().channelUnits };
+    dataset.channelNames.forEach((name, idx) => {
+      if (name && !aliases[idx]?.trim()) aliases[idx] = name;
+    });
+    dataset.channelUnits.forEach((u, idx) => {
+      if (u && !units[idx]?.trim()) units[idx] = u;
+    });
+
+    const initialCursor = Math.min(5000, dataset.durationMs);
+    const endIdx = findReplayIndex(dataset.timestampsMs, initialCursor);
+    telemetryBus.loadReplaySlice(
+      dataset.timestampsMs,
+      dataset.channels,
+      dataset.channelCount,
+      endIdx + 1
+    );
+
+    set({
+      paused: false,
+      channelCount: Math.max(1, Math.min(MAX_RAW_CHANNELS, dataset.channelCount)),
+      channelAliases: aliases,
+      channelUnits: units,
+      replay: {
+        active: true,
+        dataset,
+        playing: false,
+        speed: 1,
+        cursorMs: initialCursor,
+        durationMs: dataset.durationMs,
+      },
+    });
+    const fileName = dataset.sourcePath.split(/[/\\]/).pop() ?? dataset.sourcePath;
+    get().pushLog("INFO", `Replay opened: ${fileName} (${dataset.totalFrames} frames)`);
+    get().pushToast(
+      "success",
+      `已打开离线回放 (${dataset.format.toUpperCase()})`,
+      `${fileName} · ${dataset.totalFrames} 帧${dataset.downsampled ? "（已抽样）" : ""}`
+    );
+  },
+
+  setReplayPlaying: (playing) => {
+    const r = get().replay;
+    if (!r.active || !r.dataset) return;
+    if (playing && r.cursorMs >= r.durationMs) {
+      get().seekReplay(0);
+    }
+    set({ replay: { ...get().replay, playing } });
+  },
+
+  setReplaySpeed: (speed) => {
+    set({ replay: { ...get().replay, speed } });
+  },
+
+  seekReplay: (cursorMs) => {
+    const r = get().replay;
+    if (!r.active || !r.dataset) return;
+    const clamped = Math.max(0, Math.min(r.durationMs, cursorMs));
+    const idx = findReplayIndex(r.dataset.timestampsMs, clamped);
+    telemetryBus.loadReplaySlice(
+      r.dataset.timestampsMs,
+      r.dataset.channels,
+      r.dataset.channelCount,
+      idx + 1
+    );
+    set({ replay: { ...r, cursorMs: clamped } });
+  },
+
+  exitReplay: () => {
+    telemetryBus.clear();
+    set({ replay: EMPTY_REPLAY });
+    get().pushLog("INFO", "Exited offline replay");
+  },
+
   toggleScopeChannel: (scopeId, chIdx) => {
-    const current = get().scopeBindings[scopeId] ?? [];
+    const w = get().widgets[scopeId];
+    const current = w?.scopeChannels ?? get().scopeBindings[scopeId] ?? [];
     const exists = current.includes(chIdx);
     const next = exists
       ? current.filter((c) => c !== chIdx)
       : [...current, chIdx].sort((a, b) => a - b);
-    set({
-      scopeBindings: {
-        ...get().scopeBindings,
-        [scopeId]: next,
+    const nextWidgets: Record<string, WidgetInstance> = {
+      ...get().widgets,
+      [scopeId]: {
+        ...(w ?? { id: scopeId, kind: "scope" as const }),
+        scopeChannels: next,
       },
+    };
+    set({
+      widgets: nextWidgets,
+      scopeBindings: syncScopeBindingsFromWidgets(nextWidgets),
     });
     saveWorkspace(get());
   },
@@ -1392,7 +1996,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const refLbl =
       channelAliases[metricsRefChannel]?.trim() || `CH${metricsRefChannel}`;
     const actLbl =
-      derivedChannels.find((d) => 16 + d.id === metricsActualChannel)?.label ||
+      derivedChannels.find((d) => MAX_RAW_CHANNELS + d.id === metricsActualChannel)?.label ||
       channelAliases[metricsActualChannel]?.trim() ||
       `CH${metricsActualChannel}`;
     const snap: MetricSnapshot = {
@@ -1441,9 +2045,17 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   exportWorkspaceJson: () => {
     const s = get();
+    const safeBridgeConfig: AgentBridgeConfig = {
+      ...s.agentBridgeConfig,
+      txPolicy:
+        s.agentBridgeConfig.txPolicy === "whitelist_auto"
+          ? "confirm"
+          : s.agentBridgeConfig.txPolicy,
+    };
     return JSON.stringify(
       {
-        version: "1.2.0",
+        version: "1.3.0",
+        locale: s.locale,
         theme: s.theme,
         sourceKind: s.sourceKind,
         protocol: s.protocol,
@@ -1471,10 +2083,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         attitudeBinding: s.attitudeBinding,
         estopPayload: s.estopPayload,
         estopMode: s.estopMode,
-        sessionsDir: s.sessionsDir,
-        agentBridgeConfig: s.agentBridgeConfig,
+        // Intentionally strip local sessionsDir for portable sharing
+        agentBridgeConfig: safeBridgeConfig,
         activePreset: s.activePreset,
         layout: s.layout,
+        tabs: s.tabs,
+        activeTabId: s.activeTabId,
+        widgets: s.widgets,
         customSliders: s.customSliders,
         quickCommands: s.quickCommands,
       },
@@ -1485,13 +2100,31 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   importWorkspaceJson: (raw) => {
     try {
-      const parsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
+      const rawParsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
+      const fromV1 = !rawParsed.version || rawParsed.version.startsWith("1.2");
+      const parsed = migrateWorkspaceObject(rawParsed, fromV1);
       const derived = parsed.derivedChannels ?? get().derivedChannels;
       telemetryBus.setDerivedDefs(derived);
-      const nextBridgeCfg = parsed.agentBridgeConfig
+
+      let policyDowngraded = false;
+      const mergedBridge: AgentBridgeConfig = parsed.agentBridgeConfig
         ? { ...DEFAULT_AGENT_BRIDGE_CONFIG, ...parsed.agentBridgeConfig }
         : get().agentBridgeConfig;
+      if (mergedBridge.txPolicy === "whitelist_auto") {
+        mergedBridge.txPolicy = "confirm";
+        policyDowngraded = true;
+      }
+
+      const nextTabs = parsed.tabs && parsed.tabs.length > 0 ? parsed.tabs : get().tabs;
+      const nextActiveTabId =
+        parsed.activeTabId && nextTabs.some((t) => t.id === parsed.activeTabId)
+          ? parsed.activeTabId
+          : nextTabs[0].id;
+      const activeTab = nextTabs.find((t) => t.id === nextActiveTabId) ?? nextTabs[0];
+      const nextWidgets = parsed.widgets ?? get().widgets;
+
       set({
+        locale: parsed.locale ?? get().locale,
         theme: parsed.theme ?? get().theme,
         sourceKind: parsed.sourceKind ?? get().sourceKind,
         protocol: parsed.protocol ?? get().protocol,
@@ -1511,7 +2144,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         channelAliases: parsed.channelAliases ?? get().channelAliases,
         channelUnits: parsed.channelUnits ?? get().channelUnits,
         derivedChannels: derived,
-        scopeBindings: parsed.scopeBindings ?? get().scopeBindings,
+        scopeBindings: syncScopeBindingsFromWidgets(nextWidgets),
         metricsRefChannel: parsed.metricsRefChannel ?? get().metricsRefChannel,
         metricsActualChannel:
           parsed.metricsActualChannel ?? get().metricsActualChannel,
@@ -1520,17 +2153,28 @@ export const useAppStore = create<AppState>((set, get) => ({
         attitudeBinding: parsed.attitudeBinding ?? get().attitudeBinding,
         estopPayload: parsed.estopPayload ?? get().estopPayload,
         estopMode: parsed.estopMode ?? get().estopMode,
-        sessionsDir: parsed.sessionsDir ?? get().sessionsDir,
-        agentBridgeConfig: nextBridgeCfg,
-        activePreset: parsed.activePreset ?? get().activePreset,
-        layout: Array.isArray(parsed.layout) ? parsed.layout : get().layout,
+        // Preserve local sessionsDir rather than trusting imported paths
+        agentBridgeConfig: mergedBridge,
+        tabs: nextTabs,
+        activeTabId: nextActiveTabId,
+        widgets: nextWidgets,
+        activePreset: activeTab.preset,
+        layout: activeTab.layout.map((x) => ({ ...x })),
         customSliders: parsed.customSliders ?? get().customSliders,
         quickCommands: parsed.quickCommands ?? get().quickCommands,
       });
       saveWorkspace(get());
       void get().initAgentBridge();
       get().pushLog("OK", "Workspace profile imported");
-      get().pushToast("success", "工程配置已导入");
+      if (policyDowngraded) {
+        get().pushToast(
+          "info",
+          "工程配置已导入（安全降级）",
+          "已将导入配置中的自动下发策略降级为确认模式，并保留本机录包目录"
+        );
+      } else {
+        get().pushToast("success", "工程配置已导入");
+      }
       return true;
     } catch {
       return false;
@@ -1551,7 +2195,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       return;
     }
     try {
-      const savedPath = await saveExportFile(filename, content);
+      const ext = filename.includes(".") ? filename.split(".").pop() ?? "" : "";
+      const targetPath = await pickSaveFilePath(
+        filename,
+        ext ? [{ name: ext.toUpperCase(), extensions: [ext] }] : undefined
+      );
+      if (!targetPath) return;
+      const savedPath = await saveExportFile(filename, content, targetPath);
       get().pushLog("OK", `Exported -> ${savedPath}`);
       get().pushToast("success", "文件已保存", savedPath);
     } catch (err) {

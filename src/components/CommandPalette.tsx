@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Search } from "lucide-react";
+import { t } from "../lib/i18n";
+import { isTauriRuntime, pickOpenFilePath } from "../lib/ipc";
 import { telemetryBus } from "../lib/telemetryBus";
 import { useAppStore, WIDGET_CATALOG } from "../stores/useAppStore";
 
@@ -13,6 +15,8 @@ interface PaletteAction {
 export function CommandPalette() {
   const open = useAppStore((s) => s.paletteOpen);
   const setOpen = useAppStore((s) => s.setPaletteOpen);
+  const locale = useAppStore((s) => s.locale);
+  const toggleLocale = useAppStore((s) => s.toggleLocale);
 
   const connected = useAppStore((s) => s.connected);
   const connect = useAppStore((s) => s.connect);
@@ -21,8 +25,11 @@ export function CommandPalette() {
   const paused = useAppStore((s) => s.paused);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const applyPreset = useAppStore((s) => s.applyPreset);
+  const addTab = useAppStore((s) => s.addTab);
+  const openReplayPath = useAppStore((s) => s.openReplayPath);
   const layout = useAppStore((s) => s.layout);
-  const addWidget = useAppStore((s) => s.addWidget);
+  const widgets = useAppStore((s) => s.widgets);
+  const addWidgetInstance = useAppStore((s) => s.addWidgetInstance);
   const removeWidget = useAppStore((s) => s.removeWidget);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const estop = useAppStore((s) => s.estop);
@@ -50,22 +57,65 @@ export function CommandPalette() {
   }, [open]);
 
   const actions = useMemo<PaletteAction[]>(() => {
+    const en = locale === "en-US";
     const base: PaletteAction[] = [
       {
         id: "conn",
-        label: connected ? "断开当前数据流" : "连接 / 监听当前数据源",
+        label: connected
+          ? en
+            ? "Disconnect active stream"
+            : "断开当前数据流"
+          : en
+          ? "Connect / Listen to data source"
+          : "连接 / 监听当前数据源",
         hint: "Connection",
         run: () => void (connected ? disconnect() : connect()),
       },
       {
+        id: "new-tab",
+        label: en ? "New Workspace Tab" : "新建工作区标签页",
+        hint: "Tab",
+        run: () => addTab("standard"),
+      },
+      ...(isTauriRuntime()
+        ? [
+            {
+              id: "open-replay",
+              label: en
+                ? "Open offline replay (.mcap / .csv)"
+                : "打开离线回放 (.mcap / .csv)",
+              hint: "Replay",
+              run: () => {
+                void pickOpenFilePath([
+                  { name: "Telemetry Replay", extensions: ["mcap", "csv"] },
+                ]).then((p) => {
+                  if (p) void openReplayPath(p);
+                });
+              },
+            },
+          ]
+        : []),
+      {
         id: "pause",
-        label: paused ? "恢复示波器实时刷新" : "暂停示波器实时刷新",
+        label: paused
+          ? en
+            ? "Resume live waveform refresh"
+            : "恢复示波器实时刷新"
+          : en
+          ? "Pause live waveform refresh"
+          : "暂停示波器实时刷新",
         hint: "Space",
         run: () => togglePause(),
       },
       {
         id: "rec",
-        label: recording ? "停止无损录包 (.mcap)" : "开始后台无损录包 (.mcap)",
+        label: recording
+          ? en
+            ? "Stop lossless recording (.mcap)"
+            : "停止无损录包 (.mcap)"
+          : en
+          ? "Start lossless recording (.mcap)"
+          : "开始后台无损录包 (.mcap)",
         hint: "Ctrl+R",
         run: () => void toggleRecording(),
       },
@@ -73,7 +123,7 @@ export function CommandPalette() {
         ? [
             {
               id: "marker",
-              label: "添加录包事件标记 (Marker Tag)",
+              label: en ? "Add Marker Tag" : "添加录包事件标记 (Marker Tag)",
               hint: "M",
               run: () => void addMarker("marker", ""),
             },
@@ -83,7 +133,9 @@ export function CommandPalette() {
         ? [
             {
               id: "export-mcap-csv",
-              label: `导出上次录包为完整 CSV (${lastRecording.frames} 帧)`,
+              label: en
+                ? `Export last recording to CSV (${lastRecording.frames} frames)`
+                : `导出上次录包为完整 CSV (${lastRecording.frames} 帧)`,
               hint: "Export",
               run: () => void exportLastRecordingCsv(),
             },
@@ -91,31 +143,37 @@ export function CommandPalette() {
         : []),
       {
         id: "clear-wave",
-        label: "清空示波器波形缓冲",
+        label: en ? "Clear waveform buffer" : "清空示波器波形缓冲",
         hint: "Scope",
         run: () => clearWaveform(),
       },
       {
         id: "reset-metrics",
-        label: "重置实时误差与阶跃统计",
+        label: en ? "Reset control metrics window" : "重置实时误差与阶跃统计",
         hint: "Metrics",
         run: () => void resetMetricsStats(),
       },
       {
         id: "settings",
-        label: "打开工作区与协议设置",
+        label: en ? "Open workspace settings" : "打开工作区与协议设置",
         hint: "Settings",
         run: () => setSettingsOpen(true),
       },
       {
         id: "theme",
-        label: "切换 Dark / Light 主题",
+        label: en ? "Toggle Dark / Light theme" : "切换 Dark / Light 主题",
         hint: "Appearance",
         run: () => toggleTheme(),
       },
       {
+        id: "lang",
+        label: en ? "Switch language to 简体中文" : "切换界面语言至 English",
+        hint: "Language",
+        run: () => toggleLocale(),
+      },
+      {
         id: "csv",
-        label: "导出全部通道缓冲区为 CSV",
+        label: en ? "Export all buffered channels to CSV" : "导出全部通道缓冲区为 CSV",
         hint: "Export",
         run: () => {
           const chs = Array.from({ length: channelCount }, (_, i) => i);
@@ -131,58 +189,88 @@ export function CommandPalette() {
       },
       {
         id: "preset-std",
-        label: "切换布局预设：默认工作台",
+        label: en ? "Apply preset: Workbench" : "切换布局预设：默认工作台",
         hint: "Preset",
         run: () => applyPreset("standard"),
       },
       {
         id: "preset-scope",
-        label: "切换布局预设：纯示波器",
+        label: en ? "Apply preset: Scopes" : "切换布局预设：纯示波器",
         hint: "Preset",
         run: () => applyPreset("scope"),
       },
       {
         id: "preset-analysis",
-        label: "切换布局预设：频谱与姿态分析",
+        label: en ? "Apply preset: FFT & 3D" : "切换布局预设：频谱与姿态分析",
         hint: "Preset",
         run: () => applyPreset("analysis"),
       },
       {
+        id: "preset-xy-gauge",
+        label: en ? "Apply preset: XY & Gauge" : "切换布局预设：XY 与仪表盘",
+        hint: "Preset",
+        run: () => applyPreset("xy_gauge"),
+      },
+      {
         id: "preset-blank",
-        label: "切换布局预设：空白画布",
+        label: en ? "Apply preset: Blank Canvas" : "切换布局预设：空白画布",
         hint: "Preset",
         run: () => applyPreset("blank"),
       },
       {
         id: "estop",
-        label: "触发 E-STOP 紧急停机指令",
+        label: en ? "Trigger E-STOP" : "触发 E-STOP 紧急停机指令",
         hint: "Safety",
         run: () => void estop(),
       },
     ];
 
     for (const w of WIDGET_CATALOG) {
-      const exists = layout.some((item) => item.i === w.id);
-      base.push({
-        id: `widget-${w.id}`,
-        label: `${exists ? "关闭控件" : "添加控件"}：${w.title}`,
-        hint: "Widget",
-        run: () => (exists ? removeWidget(w.id) : addWidget(w.id)),
-      });
+      const name = en ? w.titleEn : w.title;
+      if (w.multiInstance) {
+        base.push({
+          id: `add-${w.kind}`,
+          label: en ? `Add widget: ${name}` : `添加控件实例：${name}`,
+          hint: "Widget",
+          run: () => {
+            addWidgetInstance(w.kind);
+          },
+        });
+      } else {
+        const existing = layout.find(
+          (item) => item.i === w.kind || widgets[item.i]?.kind === w.kind
+        );
+        base.push({
+          id: `widget-${w.kind}`,
+          label: existing
+            ? en
+              ? `Close widget: ${name}`
+              : `关闭控件：${name}`
+            : en
+            ? `Add widget: ${name}`
+            : `添加控件：${name}`,
+          hint: "Widget",
+          run: () => (existing ? removeWidget(existing.i) : addWidgetInstance(w.kind)),
+        });
+      }
     }
     return base;
   }, [
+    locale,
     connected,
     paused,
     recording,
     lastRecording,
     layout,
+    widgets,
     channelCount,
     channelAliases,
     channelUnits,
     derivedChannels,
     connect,
     disconnect,
+    addTab,
+    openReplayPath,
     togglePause,
     toggleRecording,
     addMarker,
@@ -191,10 +279,11 @@ export function CommandPalette() {
     resetMetricsStats,
     setSettingsOpen,
     toggleTheme,
+    toggleLocale,
     saveExport,
     applyPreset,
     estop,
-    addWidget,
+    addWidgetInstance,
     removeWidget,
   ]);
 
@@ -248,7 +337,7 @@ export function CommandPalette() {
                 exec(filtered[selectedIdx]);
               }
             }}
-            placeholder="输入命令、控件名或预设..."
+            placeholder={t(locale, "palette.placeholder")}
             className="flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
           />
           <span className="px-1.5 py-0.5 rounded border border-[var(--border-subtle)] text-[10px] font-num text-[var(--text-muted)]">
@@ -259,7 +348,7 @@ export function CommandPalette() {
         <div className="max-h-72 overflow-y-auto p-1.5 space-y-0.5">
           {filtered.length === 0 ? (
             <div className="py-6 text-center text-xs text-[var(--text-muted)]">
-              无匹配命令
+              {t(locale, "palette.noMatch")}
             </div>
           ) : (
             filtered.map((item, idx) => (

@@ -1,3 +1,4 @@
+use crate::analytics::derived::MAX_RAW_CHANNELS;
 use crate::error::AppError;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use mcap::records::{MessageHeader, Metadata};
@@ -83,6 +84,24 @@ pub struct RecordingStatus {
     pub markers: u64,
     pub dropped: u64,
     pub elapsed_ms: u64,
+}
+
+pub const DEFAULT_REPLAY_MAX_FRAMES: usize = 262_144;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayDataset {
+    pub source_path: String,
+    pub format: String, // "mcap" | "csv"
+    pub channel_count: usize,
+    pub channel_names: Vec<String>,
+    pub channel_units: Vec<String>,
+    pub timestamps_ms: Vec<f64>,
+    pub channels: Vec<Vec<f32>>,
+    pub markers: Vec<RecordMarker>,
+    pub total_frames: usize,
+    pub downsampled: bool,
+    pub duration_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -768,7 +787,9 @@ pub(crate) fn build_telemetry_schema(channels: &[ChannelMetaInfo]) -> String {
         "ch".into(),
         serde_json::json!({ "type": "array", "items": { "type": "number" } }),
     );
-    for i in 0..16 {
+    let max_idx = channels.iter().map(|c| c.index + 1).max().unwrap_or(0);
+    let prop_count = 16.max(max_idx).min(MAX_RAW_CHANNELS);
+    for i in 0..prop_count {
         props.insert(format!("ch{i}"), serde_json::json!({ "type": "number" }));
     }
     for key in build_unique_alias_keys(channels).into_iter().flatten() {
@@ -788,13 +809,13 @@ pub(crate) fn build_unique_alias_keys(channels: &[ChannelMetaInfo]) -> Vec<Optio
         .into_iter()
         .map(str::to_string)
         .collect();
-    for i in 0..16 {
+    for i in 0..MAX_RAW_CHANNELS {
         used.insert(format!("ch{i}"));
     }
 
-    let mut result = vec![None; 16];
+    let mut result = vec![None; MAX_RAW_CHANNELS];
     for ch in channels {
-        if ch.index >= 16 {
+        if ch.index >= MAX_RAW_CHANNELS {
             continue;
         }
         let clean = sanitize_identifier(&ch.alias);
@@ -927,6 +948,318 @@ pub fn export_mcap_to_csv(mcap_path: &str, out_path: Option<&Path>) -> Result<St
     bw.flush()?;
 
     Ok(target_path.to_string_lossy().into_owned())
+}
+
+pub fn load_replay_file(path: &str, max_frames: Option<usize>) -> Result<ReplayDataset, AppError> {
+    let file_path = Path::new(path);
+    if !file_path.exists() {
+        return Err(AppError::Message(format!("找不到回放文件: {path}")));
+    }
+    let cap = max_frames.unwrap_or(DEFAULT_REPLAY_MAX_FRAMES).max(2);
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "mcap" => load_replay_mcap(file_path, cap),
+        "csv" => load_replay_csv(file_path, cap),
+        _ => Err(AppError::Message(format!(
+            "不支持的回放文件格式 `.{ext}`（支持 .mcap / .csv）"
+        ))),
+    }
+}
+
+fn downsample_indices(total: usize, cap: usize) -> (Vec<usize>, bool) {
+    if total <= cap {
+        return ((0..total).collect(), false);
+    }
+    let mut idxs = Vec::with_capacity(cap);
+    let denom = (cap - 1) as f64;
+    let max_idx = (total - 1) as f64;
+    for i in 0..cap {
+        let pos = ((i as f64 / denom) * max_idx).round() as usize;
+        idxs.push(pos.min(total - 1));
+    }
+    (idxs, true)
+}
+
+fn load_replay_mcap(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppError> {
+    let bytes = fs::read(file_path)?;
+    let meta_channels: Vec<ChannelMetaInfo> = file_path
+        .parent()
+        .map(|p| p.join("meta.json"))
+        .filter(|p| p.exists())
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<SessionManifest>(&raw).ok())
+        .map(|m| m.channels)
+        .unwrap_or_default();
+
+    let stream = MessageStream::new(&bytes)
+        .map_err(|e| AppError::Message(format!("MCAP 解析失败: {e}")))?;
+
+    let mut raw_rows: Vec<(f64, Vec<f32>)> = Vec::new();
+    let mut markers: Vec<RecordMarker> = Vec::new();
+    let mut max_ch = 0usize;
+
+    for msg_res in stream {
+        let msg = msg_res.map_err(|e| AppError::Message(format!("MCAP 读取记录失败: {e}")))?;
+        match msg.channel.topic.as_str() {
+            "/seria/telemetry" => {
+                if let Ok(val) = serde_json::from_slice::<Value>(&msg.data) {
+                    let t_ms = val.get("t_ms").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    if let Some(arr) = val.get("ch").and_then(|v| v.as_array()) {
+                        let n = arr.len().min(MAX_RAW_CHANNELS);
+                        let mut vals = Vec::with_capacity(n);
+                        for item in arr.iter().take(n) {
+                            let f = item.as_f64().unwrap_or(0.0) as f32;
+                            vals.push(if f.is_finite() { f } else { 0.0 });
+                        }
+                        if vals.len() > max_ch {
+                            max_ch = vals.len();
+                        }
+                        raw_rows.push((t_ms, vals));
+                    }
+                }
+            }
+            "/seria/markers" => {
+                if let Ok(m) = serde_json::from_slice::<RecordMarker>(&msg.data) {
+                    markers.push(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if raw_rows.is_empty() {
+        return Err(AppError::Message("MCAP 文件中未找到 /seria/telemetry 波形数据".into()));
+    }
+
+    let total_frames = raw_rows.len();
+    let t0 = raw_rows.first().map(|(t, _)| *t).unwrap_or(0.0);
+    let ch_count = max_ch.clamp(1, MAX_RAW_CHANNELS);
+
+    let (sample_indices, downsampled) = downsample_indices(total_frames, cap);
+    let mut timestamps_ms = Vec::with_capacity(sample_indices.len());
+    let mut channels: Vec<Vec<f32>> = (0..ch_count)
+        .map(|_| Vec::with_capacity(sample_indices.len()))
+        .collect();
+
+    for idx in sample_indices {
+        let (t_ms, row) = &raw_rows[idx];
+        timestamps_ms.push((*t_ms - t0).max(0.0));
+        for (c, buf) in channels.iter_mut().enumerate().take(ch_count) {
+            buf.push(row.get(c).copied().unwrap_or(0.0));
+        }
+    }
+
+    let duration_ms = timestamps_ms.last().copied().unwrap_or(0.0);
+    let mut channel_names = Vec::with_capacity(ch_count);
+    let mut channel_units = Vec::with_capacity(ch_count);
+    for i in 0..ch_count {
+        let meta = meta_channels.iter().find(|c| c.index == i);
+        let name = meta
+            .map(|c| c.alias.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("CH{i}"));
+        let unit = meta.map(|c| c.unit.trim().to_string()).unwrap_or_default();
+        channel_names.push(name);
+        channel_units.push(unit);
+    }
+
+    Ok(ReplayDataset {
+        source_path: file_path.to_string_lossy().into_owned(),
+        format: "mcap".into(),
+        channel_count: ch_count,
+        channel_names,
+        channel_units,
+        timestamps_ms,
+        channels,
+        markers,
+        total_frames,
+        downsampled,
+        duration_ms,
+    })
+}
+
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    let _ = chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+fn parse_header_name_and_unit(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if let (Some(open), Some(close)) = (trimmed.rfind('('), trimmed.rfind(')')) {
+        if close > open && close + 1 == trimmed.len() {
+            let name = trimmed[..open].trim().to_string();
+            let unit = trimmed[open + 1..close].trim().to_string();
+            if !name.is_empty() {
+                return (name, unit);
+            }
+        }
+    }
+    (trimmed.to_string(), String::new())
+}
+
+fn load_replay_csv(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppError> {
+    let text = fs::read_to_string(file_path)?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let first = lines
+        .next()
+        .ok_or_else(|| AppError::Message("CSV 文件为空".into()))?;
+    let first_cols = split_csv_line(first);
+    let has_header = first_cols.iter().any(|c| c.parse::<f64>().is_err());
+
+    let (time_col, time_scale_ms, channel_names, channel_units, first_data_cols) = if has_header {
+        let lower0 = first_cols
+            .first()
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_time_col = lower0.contains("time")
+            || lower0 == "t"
+            || lower0 == "t_s"
+            || lower0 == "t_ms"
+            || lower0.ends_with("_ms")
+            || lower0.ends_with("_s");
+        let scale = if is_time_col && (lower0.contains("ms") && !lower0.contains("time_s")) {
+            1.0
+        } else {
+            1000.0
+        };
+        let start = if is_time_col { 1 } else { 0 };
+        let mut names = Vec::new();
+        let mut units = Vec::new();
+        for col in first_cols.iter().skip(start).take(MAX_RAW_CHANNELS) {
+            let (n, u) = parse_header_name_and_unit(col);
+            names.push(if n.is_empty() {
+                format!("CH{}", names.len())
+            } else {
+                n
+            });
+            units.push(u);
+        }
+        (
+            if is_time_col { Some(0usize) } else { None },
+            scale,
+            names,
+            units,
+            None,
+        )
+    } else {
+        (None, 1000.0, Vec::new(), Vec::new(), Some(first_cols))
+    };
+
+    let mut raw_rows: Vec<(f64, Vec<f32>)> = Vec::new();
+    let mut max_ch = channel_names.len();
+    let mut push_cols = |cols: &[String], row_idx: usize| {
+        let t_ms = match time_col {
+            Some(tc) => cols
+                .get(tc)
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .map(|v| v * time_scale_ms)
+                .unwrap_or(row_idx as f64),
+            None => row_idx as f64,
+        };
+        let start = if time_col.is_some() { 1 } else { 0 };
+        let n = cols.len().saturating_sub(start).min(MAX_RAW_CHANNELS);
+        if n == 0 {
+            return;
+        }
+        let mut vals = Vec::with_capacity(n);
+        for c in cols.iter().skip(start).take(n) {
+            let v = c.parse::<f32>().ok().filter(|x| x.is_finite()).unwrap_or(0.0);
+            vals.push(v);
+        }
+        if vals.len() > max_ch {
+            max_ch = vals.len();
+        }
+        raw_rows.push((t_ms, vals));
+    };
+
+    let mut row_idx = 0usize;
+    if let Some(cols) = first_data_cols {
+        push_cols(&cols, row_idx);
+        row_idx += 1;
+    }
+    for line in lines {
+        let cols = split_csv_line(line);
+        if cols.is_empty() {
+            continue;
+        }
+        push_cols(&cols, row_idx);
+        row_idx += 1;
+    }
+
+    if raw_rows.is_empty() {
+        return Err(AppError::Message("CSV 文件未包含有效数值行".into()));
+    }
+
+    let total_frames = raw_rows.len();
+    let t0 = raw_rows.first().map(|(t, _)| *t).unwrap_or(0.0);
+    let ch_count = max_ch.clamp(1, MAX_RAW_CHANNELS);
+
+    let (sample_indices, downsampled) = downsample_indices(total_frames, cap);
+    let mut timestamps_ms = Vec::with_capacity(sample_indices.len());
+    let mut channels: Vec<Vec<f32>> = (0..ch_count)
+        .map(|_| Vec::with_capacity(sample_indices.len()))
+        .collect();
+
+    for idx in sample_indices {
+        let (t_ms, row) = &raw_rows[idx];
+        timestamps_ms.push((*t_ms - t0).max(0.0));
+        for (c, buf) in channels.iter_mut().enumerate().take(ch_count) {
+            buf.push(row.get(c).copied().unwrap_or(0.0));
+        }
+    }
+
+    let mut final_names = channel_names;
+    let mut final_units = channel_units;
+    while final_names.len() < ch_count {
+        final_names.push(format!("CH{}", final_names.len()));
+        final_units.push(String::new());
+    }
+    final_names.truncate(ch_count);
+    final_units.truncate(ch_count);
+
+    let duration_ms = timestamps_ms.last().copied().unwrap_or(0.0);
+
+    Ok(ReplayDataset {
+        source_path: file_path.to_string_lossy().into_owned(),
+        format: "csv".into(),
+        channel_count: ch_count,
+        channel_names: final_names,
+        channel_units: final_units,
+        timestamps_ms,
+        channels,
+        markers: Vec::new(),
+        total_frames,
+        downsampled,
+        duration_ms,
+    })
 }
 
 pub(crate) fn escape_csv(s: &str) -> String {
@@ -1120,6 +1453,24 @@ mod tests {
         let lines: Vec<&str> = csv_text.lines().collect();
         assert_eq!(lines.len(), 201);
         assert_eq!(lines[0], "time_s,ref_vel (rad/s),act_vel (rad/s)");
+
+        let replay = load_replay_file(&summary.mcap_path, None).unwrap();
+        assert_eq!(replay.format, "mcap");
+        assert_eq!(replay.channel_count, 2);
+        assert_eq!(replay.channel_names, vec!["ref_vel", "act_vel"]);
+        assert_eq!(replay.channel_units, vec!["rad/s", "rad/s"]);
+        assert_eq!(replay.total_frames, 200);
+        assert!(!replay.downsampled);
+        assert_eq!(replay.markers.len(), 2);
+
+        let csv_replay = load_replay_file(&csv_out.to_string_lossy(), Some(50)).unwrap();
+        assert_eq!(csv_replay.format, "csv");
+        assert_eq!(csv_replay.channel_count, 2);
+        assert_eq!(csv_replay.channel_names, vec!["ref_vel", "act_vel"]);
+        assert_eq!(csv_replay.channel_units, vec!["rad/s", "rad/s"]);
+        assert_eq!(csv_replay.total_frames, 200);
+        assert_eq!(csv_replay.timestamps_ms.len(), 50);
+        assert!(csv_replay.downsampled);
 
         let _ = fs::remove_dir_all(&tmp);
     }

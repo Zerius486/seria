@@ -135,6 +135,10 @@ export type TelemetryEvent =
       bytes: number[];
     }
   | {
+      kind: "channelNames";
+      names: string[];
+    }
+  | {
       kind: "status";
       state: string;
       message: string;
@@ -149,28 +153,102 @@ export type TelemetryEvent =
       reason: string;
     };
 
-export type ScopeWidgetId = "scope_1" | "scope_2";
-export type WidgetId =
-  | ScopeWidgetId
+export type ScopeWidgetId = string;
+export type WidgetKind =
+  | "scope"
+  | "xy_plot"
+  | "stat_gauge"
   | "metrics"
   | "fft"
   | "attitude"
   | "controls"
   | "terminal";
 
-export interface WidgetMeta {
-  id: WidgetId;
+export type WidgetId = string;
+
+export interface XyPlotConfig {
+  xCh: number;
+  yCh: number;
+  trailPoints: number;
+  equalAspect: boolean;
+  showFade: boolean;
+  lockRange: boolean;
+  rangeMinX?: number;
+  rangeMaxX?: number;
+  rangeMinY?: number;
+  rangeMaxY?: number;
+}
+
+export interface StatGaugeCardConfig {
+  ch: number;
+  warnHigh?: number | null;
+  dangerHigh?: number | null;
+  warnLow?: number | null;
+  dangerLow?: number | null;
+  digits?: number;
+}
+
+export interface StatGaugeConfig {
+  cards: StatGaugeCardConfig[];
+  bitfieldEnabled: boolean;
+  bitfieldCh: number;
+  bitLabels: string[];
+}
+
+export interface WidgetInstance {
+  id: string;
+  kind: WidgetKind;
+  title?: string;
+  scopeChannels?: number[];
+  xyConfig?: XyPlotConfig;
+  gaugeConfig?: StatGaugeConfig;
+}
+
+export interface WorkspaceTab {
+  id: string;
   title: string;
+  preset: PresetId;
+  layout: Layout;
+}
+
+export interface WidgetMeta {
+  kind: WidgetKind;
+  title: string;
+  titleEn: string;
   minW: number;
   minH: number;
   defaultW: number;
   defaultH: number;
+  multiInstance?: boolean;
 }
 
-export type PresetId = "standard" | "scope" | "analysis" | "blank";
+export type PresetId = "standard" | "scope" | "analysis" | "xy_gauge" | "blank";
+
+export interface ReplayDataset {
+  sourcePath: string;
+  format: "mcap" | "csv";
+  channelCount: number;
+  channelNames: string[];
+  channelUnits: string[];
+  timestampsMs: number[];
+  channels: number[][];
+  markers: RecordMarker[];
+  totalFrames: number;
+  downsampled: boolean;
+  durationMs: number;
+}
+
+export interface ReplayState {
+  active: boolean;
+  dataset: ReplayDataset | null;
+  playing: boolean;
+  speed: number;
+  cursorMs: number;
+  durationMs: number;
+}
 
 export interface DerivedChannelDef {
-  id: number; // 0..3 -> maps to global channel index 16..19
+  id: number; // 0..7 -> maps to global channel index 64..71
   enabled: boolean;
   label: string;
   op: "diff" | "deriv" | "norm3";

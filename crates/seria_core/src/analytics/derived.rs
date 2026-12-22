@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const MAX_RAW_CHANNELS: usize = 16;
-pub const MAX_DERIVED_CHANNELS: usize = 4;
+pub const MAX_RAW_CHANNELS: usize = 64;
+pub const MAX_DERIVED_CHANNELS: usize = 8;
 pub const TOTAL_STREAM_CHANNELS: usize = MAX_RAW_CHANNELS + MAX_DERIVED_CHANNELS;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub enum DerivedOp {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DerivedChannelDef {
-    pub id: usize, // 0..4 -> global channel index 16..20
+    pub id: usize, // 0..8 -> global channel index 64..72
     pub enabled: bool,
     pub label: String,
     pub op: DerivedOp,
@@ -142,5 +142,28 @@ mod tests {
         assert!((r1[0] - 5.5).abs() < 1e-6);
         assert!((r1[1] - 100.0).abs() < 1e-3);
         assert!((r1[2] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn supports_64_raw_and_8_derived_channels() {
+        assert_eq!(MAX_RAW_CHANNELS, 64);
+        assert_eq!(MAX_DERIVED_CHANNELS, 8);
+        assert_eq!(TOTAL_STREAM_CHANNELS, 72);
+
+        let mut ev = DerivedEvaluator::new();
+        ev.set_defs(vec![DerivedChannelDef {
+            id: 7,
+            enabled: true,
+            label: "high_diff".into(),
+            op: DerivedOp::Diff,
+            ch_a: 63,
+            ch_b: 32,
+            ch_c: 0,
+        }]);
+        let mut raw = vec![0.0f32; 64];
+        raw[32] = 1.5;
+        raw[63] = 5.5;
+        let out = ev.eval(&raw, 0.001);
+        assert!((out[7] - 4.0).abs() < 1e-6);
     }
 }

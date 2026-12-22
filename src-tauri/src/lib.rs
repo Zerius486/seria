@@ -28,6 +28,7 @@ pub fn run() {
     let manager_cleanup = manager.clone();
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(manager)
         .setup(|app| {
             let mgr = app.state::<Arc<SessionManager>>();
@@ -59,6 +60,7 @@ pub fn run() {
             commands::add_record_marker,
             commands::get_recording_status,
             commands::export_mcap_to_csv,
+            commands::load_replay_file,
             commands::configure_agent_bridge,
             commands::get_agent_bridge_status,
             commands::sync_agent_workspace,

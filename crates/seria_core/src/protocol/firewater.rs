@@ -9,6 +9,9 @@
 pub struct FireWaterParser {
     buffer: Vec<u8>,
     echo_parsed_lines: bool,
+    pending_header: Option<Vec<String>>,
+    detected_names: Option<Vec<String>>,
+    emitted_names: bool,
     pub valid_frames: u64,
     pub dropped_segments: u64,
 }
@@ -18,9 +21,23 @@ impl FireWaterParser {
         Self {
             buffer: Vec::with_capacity(4096),
             echo_parsed_lines,
+            pending_header: None,
+            detected_names: None,
+            emitted_names: false,
             valid_frames: 0,
             dropped_segments: 0,
         }
+    }
+
+    pub fn take_detected_names(&mut self) -> Option<Vec<String>> {
+        if self.emitted_names {
+            return None;
+        }
+        if let Some(names) = self.detected_names.take() {
+            self.emitted_names = true;
+            return Some(names);
+        }
+        None
     }
 
     pub fn push_bytes(&mut self, data: &[u8]) -> (Vec<Vec<f32>>, Vec<String>) {
@@ -37,12 +54,25 @@ impl FireWaterParser {
             }
 
             if let Some(channels) = parse_firewater_line(trimmed) {
+                if !self.emitted_names && self.detected_names.is_none() {
+                    if let Some(hdr) = self.pending_header.as_ref() {
+                        if hdr.len() == channels.len() {
+                            self.detected_names = Some(hdr.clone());
+                        }
+                    }
+                    self.pending_header = None;
+                }
                 self.valid_frames += 1;
                 frames.push(channels);
                 if self.echo_parsed_lines {
                     logs.push(trimmed.to_string());
                 }
             } else {
+                if self.valid_frames == 0 && !self.emitted_names {
+                    if let Some(hdr) = parse_csv_header_line(trimmed) {
+                        self.pending_header = Some(hdr);
+                    }
+                }
                 logs.push(trimmed.to_string());
             }
         }
@@ -96,6 +126,35 @@ fn parse_firewater_line(line: &str) -> Option<Vec<f32>> {
     }
 }
 
+fn parse_csv_header_line(line: &str) -> Option<Vec<String>> {
+    if !line.contains(',') || line.contains('[') || line.contains(']') || line.contains(':') {
+        return None;
+    }
+    let mut names = Vec::new();
+    for part in line.split(',') {
+        let token = part.trim();
+        if token.is_empty() || token.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let first = token.chars().next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        if !token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+        {
+            return None;
+        }
+        names.push(token.to_string());
+    }
+    if names.len() >= 2 {
+        Some(names)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +180,22 @@ mod tests {
         let (f, l) = p.push_bytes(b"pid_0: 45.0, 44.8\n");
         assert_eq!(f, vec![vec![45.0, 44.8]]);
         assert_eq!(l, vec!["pid_0: 45.0, 44.8"]);
+    }
+
+    #[test]
+    fn detects_csv_header_names_before_first_frame() {
+        let mut p = FireWaterParser::new(false);
+        let (f1, l1) = p.push_bytes(b"ref,pos,err\n");
+        assert!(f1.is_empty());
+        assert_eq!(l1, vec!["ref,pos,err"]);
+        assert_eq!(p.take_detected_names(), None);
+
+        let (f2, _) = p.push_bytes(b"1.0, 0.9, 0.1\n");
+        assert_eq!(f2.len(), 1);
+        assert_eq!(
+            p.take_detected_names(),
+            Some(vec!["ref".into(), "pos".into(), "err".into()])
+        );
+        assert_eq!(p.take_detected_names(), None);
     }
 }

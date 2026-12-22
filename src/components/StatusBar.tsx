@@ -1,4 +1,5 @@
 import { Download, X } from "lucide-react";
+import { t } from "../lib/i18n";
 import { useAppStore } from "../stores/useAppStore";
 
 const SOURCE_BADGES: Record<string, string> = {
@@ -18,6 +19,8 @@ const PROTO_LABELS: Record<string, string> = {
 };
 
 export function StatusBar() {
+  const locale = useAppStore((s) => s.locale);
+  const replay = useAppStore((s) => s.replay);
   const connected = useAppStore((s) => s.connected);
   const reconnecting = useAppStore((s) => s.reconnecting);
   const sourceKind = useAppStore((s) => s.sourceKind);
@@ -54,14 +57,18 @@ export function StatusBar() {
   const parityChar = parity === "even" ? "E" : parity === "odd" ? "O" : "N";
   const flowSuffix =
     flowControl === "hardware" ? " HW" : flowControl === "software" ? " SW" : "";
-  const endpointSummary = isNetwork
+  const endpointSummary = replay.active && replay.dataset
+    ? `${replay.dataset.sourcePath.split(/[/\\]/).pop()} · ${replay.dataset.totalFrames} frames`
+    : isNetwork
     ? networkEndpoint
     : sourceKind === "serial"
-    ? `${selectedPort || "未选端口"} · ${baudRate} ${dataBits}${parityChar}${stopBits}${flowSuffix}`
+    ? `${selectedPort || t(locale, "status.noPort")} · ${baudRate} ${dataBits}${parityChar}${stopBits}${flowSuffix}`
     : selectedPort;
 
   const statusColor = estopArmed
     ? "var(--danger)"
+    : replay.active
+    ? "var(--accent)"
     : reconnecting
     ? "var(--warning)"
     : connected
@@ -69,12 +76,14 @@ export function StatusBar() {
     : "var(--text-muted)";
 
   const statusText = estopArmed
-    ? "E-STOP ACTIVE"
+    ? t(locale, "status.estop")
+    : replay.active
+    ? t(locale, "status.replay")
     : reconnecting
-    ? "Reconnecting..."
+    ? t(locale, "status.reconnecting")
     : connected
-    ? "Active"
-    : "Idle";
+    ? t(locale, "status.active")
+    : t(locale, "status.idle");
 
   return (
     <footer className="h-[26px] flex items-center justify-between gap-2 px-3 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[11px] font-num text-[var(--text-muted)] shrink-0 select-none">
@@ -97,7 +106,7 @@ export function StatusBar() {
             title="解除 E-STOP 锁定状态（不会自动恢复已停止的定时发包）"
             className="px-1.5 py-0.2 rounded border border-[var(--danger)]/50 bg-[var(--danger-soft)] text-[10px] font-medium text-[var(--danger)] hover:opacity-90 cursor-pointer"
           >
-            复位
+            {t(locale, "common.reset")}
           </button>
         )}
 

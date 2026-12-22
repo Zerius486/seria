@@ -1,18 +1,23 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { AlertTriangle, Check, ShieldAlert, X } from "lucide-react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { AlertTriangle, Check, FolderOpen, ShieldAlert, X } from "lucide-react";
 import { TopBar } from "./components/TopBar";
+import { TabBar } from "./components/TabBar";
+import { ReplayBar } from "./components/ReplayBar";
 import { GridCanvas } from "./components/GridCanvas";
 import { StatusBar } from "./components/StatusBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { ToastHost } from "./components/ToastHost";
+import { t } from "./lib/i18n";
 import { isTauriRuntime } from "./lib/ipc";
 import { applyShowcaseScene, getShowcaseScene } from "./lib/demoShowcase";
 import { useAppStore } from "./stores/useAppStore";
 import type { PendingAgentAction } from "./types/telemetry";
 
 export function App() {
+  const locale = useAppStore((s) => s.locale);
   const refreshPorts = useAppStore((s) => s.refreshPorts);
   const errorMessage = useAppStore((s) => s.errorMessage);
   const clearError = useAppStore((s) => s.clearError);
@@ -35,6 +40,11 @@ export function App() {
   const applyAgentSliderVal = useAppStore((s) => s.applyAgentSliderVal);
   const pushLog = useAppStore((s) => s.pushLog);
   const handleAgentPolicyLocked = useAppStore((s) => s.handleAgentPolicyLocked);
+  const openReplayPath = useAppStore((s) => s.openReplayPath);
+  const openReplayCsvText = useAppStore((s) => s.openReplayCsvText);
+  const importWorkspaceJson = useAppStore((s) => s.importWorkspaceJson);
+
+  const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -90,6 +100,84 @@ export function App() {
     pushLog,
     handleAgentPolicyLocked,
   ]);
+
+  // Tauri native drag-and-drop for .mcap / .csv replay
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlistenDrop: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent((ev) => {
+        if (!active) return;
+        const p = ev.payload;
+        if (p.type === "enter" || p.type === "over") {
+          setDragActive(true);
+        } else if (p.type === "leave") {
+          setDragActive(false);
+        } else if (p.type === "drop") {
+          setDragActive(false);
+          const first = p.paths[0];
+          if (!first) return;
+          const lower = first.toLowerCase();
+          if (lower.endsWith(".mcap") || lower.endsWith(".csv")) {
+            void openReplayPath(first);
+          }
+        }
+      })
+      .then((fn) => {
+        if (active) unlistenDrop = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      if (unlistenDrop) unlistenDrop();
+    };
+  }, [openReplayPath]);
+
+  // HTML5 drag-and-drop fallback (browser preview / .csv / .seria.json)
+  useEffect(() => {
+    const onDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes("Files")) {
+        e.preventDefault();
+        setDragActive(true);
+      }
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (e.clientX <= 0 || e.clientY <= 0) {
+        setDragActive(false);
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      if (!e.dataTransfer?.files?.length) return;
+      e.preventDefault();
+      setDragActive(false);
+      const file = e.dataTransfer.files[0];
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".csv")) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          void openReplayCsvText(String(reader.result ?? ""), file.name);
+        };
+        reader.readAsText(file);
+      } else if (lower.endsWith(".json")) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          importWorkspaceJson(String(reader.result ?? ""));
+        };
+        reader.readAsText(file);
+      }
+    };
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("dragleave", onDragLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("dragleave", onDragLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [openReplayCsvText, importWorkspaceJson]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -161,8 +249,10 @@ export function App() {
   ]);
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] relative">
       <TopBar />
+      <TabBar />
+      <ReplayBar />
 
       {pendingAgentAction && (
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-[var(--warning)]/45 bg-[var(--warning-soft)] text-xs shrink-0">
@@ -230,6 +320,15 @@ export function App() {
       <SettingsModal />
       <CommandPalette />
       <ToastHost />
+
+      {dragActive && (
+        <div className="absolute inset-0 z-50 bg-[var(--bg-canvas)]/80 backdrop-blur-[2px] flex items-center justify-center pointer-events-none">
+          <div className="px-6 py-4 rounded-xl border-2 border-dashed border-[var(--accent)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] flex items-center gap-3 text-sm font-medium text-[var(--text-primary)]">
+            <FolderOpen className="w-5 h-5 text-[var(--accent)]" />
+            <span>{t(locale, "replay.dropHint")}</span>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -380,4 +380,27 @@ mod tests {
         let inner: Value = serde_json::from_str(text).unwrap();
         assert_eq!(inner["returnedFrames"], 10);
     }
+
+    #[test]
+    fn capture_ring_supports_64_raw_plus_derived_channels_lazily() {
+        let state = AgentSharedState::default();
+        let mut chs: Vec<Vec<f32>> = (0..72).map(|_| Vec::new()).collect();
+        chs[0] = vec![1.0, 2.0];
+        chs[63] = vec![63.5, 64.5];
+        chs[71] = vec![-7.0, -8.0];
+        state.push_batch(
+            &[0.0, 1.0],
+            &chs,
+            64,
+            ControlMetrics::default(),
+            1000.0,
+            0,
+            0.0,
+        );
+        let win = state.get_raw_window(Some(vec![0, 63, 71]), None, 10);
+        assert_eq!(win["returnedFrames"], 2);
+        assert_eq!(win["values"][0][1], 2.0);
+        assert_eq!(win["values"][1][1], 64.5);
+        assert_eq!(win["values"][2][1], -8.0);
+    }
 }

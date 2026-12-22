@@ -23,7 +23,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const BACKEND_RING_CAP: usize = 65_536;
-pub const BACKEND_MAX_CHANNELS: usize = 20;
+pub const BACKEND_MAX_CHANNELS: usize = crate::analytics::derived::TOTAL_STREAM_CHANNELS;
 pub const BACKEND_RAW_HEX_CAP: usize = 16_384;
 pub const BACKEND_LOG_CAP: usize = 512;
 
@@ -211,9 +211,13 @@ impl CaptureRing {
     fn ensure_allocated(&mut self) {
         if self.timestamps.is_empty() {
             self.timestamps = vec![0.0; BACKEND_RING_CAP];
-            self.channels = (0..BACKEND_MAX_CHANNELS)
-                .map(|_| vec![0.0; BACKEND_RING_CAP])
-                .collect();
+            self.channels = (0..BACKEND_MAX_CHANNELS).map(|_| Vec::new()).collect();
+        }
+    }
+
+    fn ensure_channel(&mut self, ch: usize) {
+        if ch < self.channels.len() && self.channels[ch].is_empty() {
+            self.channels[ch] = vec![0.0; BACKEND_RING_CAP];
         }
     }
 
@@ -252,15 +256,28 @@ impl CaptureRing {
             self.detected_channels = ch_n;
         }
 
+        // Lazily allocate only channels present in this batch so low-channel streams stay lean.
+        let mut active_channels: Vec<usize> = Vec::new();
+        for (c, arr) in incoming_ch.iter().enumerate().take(BACKEND_MAX_CHANNELS) {
+            if !arr.is_empty() {
+                self.ensure_channel(c);
+                active_channels.push(c);
+            }
+        }
+        for c in 0..ch_n {
+            self.ensure_channel(c);
+        }
+
         for (i, &ts) in timestamps_ms.iter().enumerate() {
             let slot = self.head;
             self.timestamps[slot] = ts;
-            for (c, ch_buf) in self.channels.iter_mut().enumerate().take(BACKEND_MAX_CHANNELS) {
-                ch_buf[slot] = incoming_ch
-                    .get(c)
-                    .and_then(|arr| arr.get(i))
-                    .copied()
-                    .unwrap_or(0.0);
+            for &c in &active_channels {
+                self.channels[c][slot] = incoming_ch[c].get(i).copied().unwrap_or(0.0);
+            }
+            for (c, ch_buf) in self.channels.iter_mut().enumerate().take(ch_n) {
+                if incoming_ch.get(c).map(|a| a.is_empty()).unwrap_or(true) {
+                    ch_buf[slot] = 0.0;
+                }
             }
             self.head = (slot + 1) % BACKEND_RING_CAP;
             if self.count < BACKEND_RING_CAP {
@@ -857,7 +874,7 @@ impl AgentSharedState {
             for slot in slots {
                 let mut vals = Vec::with_capacity(ch_n);
                 for ch_buf in ring.channels.iter().take(ch_n) {
-                    vals.push(ch_buf[slot]);
+                    vals.push(ch_buf.get(slot).copied().unwrap_or(0.0));
                 }
                 out.push((ring.timestamps[slot], vals));
             }

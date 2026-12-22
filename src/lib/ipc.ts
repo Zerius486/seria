@@ -1,4 +1,5 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { open as dialogOpen, save as dialogSave } from "@tauri-apps/plugin-dialog";
 import type {
   AgentBridgeConfig,
   AgentBridgeStatus,
@@ -11,6 +12,7 @@ import type {
   RecordStartConfig,
   RecordingStatus,
   RecordingSummary,
+  ReplayDataset,
   SessionStateSnapshot,
   TelemetryEvent,
 } from "../types/telemetry";
@@ -138,9 +140,60 @@ export async function sendCommand(payload: string): Promise<void> {
 
 export async function saveExportFile(
   filename: string,
-  content: string
+  content: string,
+  targetPath?: string | null
 ): Promise<string> {
-  return invoke<string>("save_export_file", { filename, content });
+  return invoke<string>("save_export_file", {
+    filename,
+    content,
+    targetPath: targetPath ?? null,
+  });
+}
+
+export async function loadReplayFile(
+  path: string,
+  maxFrames?: number
+): Promise<ReplayDataset> {
+  return invoke<ReplayDataset>("load_replay_file", {
+    path,
+    maxFrames: maxFrames ?? null,
+  });
+}
+
+export async function pickSaveFilePath(
+  defaultPath: string,
+  filters?: { name: string; extensions: string[] }[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const picked = await dialogSave({
+    defaultPath,
+    filters,
+  });
+  return typeof picked === "string" && picked.trim() ? picked : null;
+}
+
+export async function pickOpenFilePath(
+  filters?: { name: string; extensions: string[] }[]
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const picked = await dialogOpen({
+    multiple: false,
+    directory: false,
+    filters,
+  });
+  return typeof picked === "string" && picked.trim() ? picked : null;
+}
+
+export async function pickDirectoryPath(
+  defaultPath?: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const picked = await dialogOpen({
+    multiple: false,
+    directory: true,
+    defaultPath: defaultPath?.trim() || undefined,
+  });
+  return typeof picked === "string" && picked.trim() ? picked : null;
 }
 
 export async function resetMetrics(): Promise<void> {

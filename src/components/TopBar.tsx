@@ -4,16 +4,20 @@ import {
   AudioWaveform,
   Box,
   Check,
-  Code2,
+  ChevronDown,
+  Compass,
   Copy,
   Flag,
   Gauge,
+  Languages,
+  LayoutDashboard,
   LayoutGrid,
   Moon,
   OctagonAlert,
   Pause,
   Play,
   Plug,
+  Plus,
   RefreshCw,
   Settings,
   SlidersHorizontal,
@@ -23,12 +27,18 @@ import {
 } from "lucide-react";
 import { CustomSelect, type SelectOption } from "./ui/CustomSelect";
 import { Switch } from "./ui/Switch";
+import { buildSnippetByLang, type SnippetLang } from "../lib/codeSnippets";
+import { t } from "../lib/i18n";
+import { getChannelColorVar, getChannelLabel, telemetryBus } from "../lib/telemetryBus";
 import { useAppStore, WIDGET_CATALOG } from "../stores/useAppStore";
 import type {
-  PresetId,
+  SerialDataBits,
+  SerialFlowControl,
+  SerialParity,
+  SerialStopBits,
   SourceKind,
   StreamProtocol,
-  WidgetId,
+  WidgetKind,
 } from "../types/telemetry";
 
 const SOURCE_OPTIONS: SelectOption[] = [
@@ -57,8 +67,46 @@ const BAUD_OPTIONS: SelectOption[] = [
   { value: "1500000", label: "1500000" },
   { value: "2000000", label: "2000000", description: "高速 USB-CDC" },
   { value: "3000000", label: "3000000" },
-  { value: "custom", label: "自定义...", description: "手动输入任意波特率" },
+  { value: "custom", label: "Custom...", description: "输入任意波特率" },
 ];
+
+const DATA_BITS_OPTIONS: SelectOption[] = [
+  { value: "8", label: "8" },
+  { value: "7", label: "7" },
+];
+
+const PARITY_OPTIONS: SelectOption[] = [
+  { value: "none", label: "None" },
+  { value: "even", label: "Even" },
+  { value: "odd", label: "Odd" },
+];
+
+const STOP_BITS_OPTIONS: SelectOption[] = [
+  { value: "1", label: "1" },
+  { value: "2", label: "2" },
+];
+
+const FLOW_OPTIONS: SelectOption[] = [
+  { value: "none", label: "None" },
+  { value: "hardware", label: "RTS/CTS" },
+  { value: "software", label: "XON/XOFF" },
+];
+
+const PROTO_SHORT: Record<string, string> = {
+  just_float: "JustFloat",
+  fire_water: "FireWater",
+  regex_kv: "RegexKV",
+  custom_struct: "Struct",
+  raw_data: "RawData",
+};
+
+const SOURCE_BADGE: Record<string, string> = {
+  mock: "MOCK",
+  udp: "UDP",
+  tcp_server: "TCP-SRV",
+  tcp_client: "TCP-CLI",
+  serial: "SERIAL",
+};
 
 const PRESET_BAUDS = new Set([
   115200, 230400, 460800, 500000, 921600, 1000000, 1500000, 2000000, 3000000,
@@ -71,18 +119,14 @@ function formatElapsed(ms: number): string {
   return `${m}:${s}`;
 }
 
-const PRESET_TABS: { id: PresetId; label: string }[] = [
-  { id: "standard", label: "工作台" },
-  { id: "scope", label: "纯示波器" },
-  { id: "analysis", label: "频谱姿态" },
-  { id: "blank", label: "空白" },
-];
-
-function WidgetIcon({ id }: { id: WidgetId }) {
-  switch (id) {
-    case "scope_1":
-    case "scope_2":
+function WidgetKindIcon({ kind }: { kind: WidgetKind }) {
+  switch (kind) {
+    case "scope":
       return <Activity className="w-3.5 h-3.5 text-[var(--text-primary)] shrink-0" />;
+    case "xy_plot":
+      return <Compass className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
+    case "stat_gauge":
+      return <LayoutDashboard className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
     case "metrics":
       return <Gauge className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
     case "fft":
@@ -96,57 +140,9 @@ function WidgetIcon({ id }: { id: WidgetId }) {
   }
 }
 
-function buildPythonSnippet(
-  sourceKind: SourceKind,
-  endpoint: string,
-  protocol: StreamProtocol
-): string {
-  const [hostPart, portPart] = endpoint.split(":");
-  const host = hostPart && hostPart !== "0.0.0.0" ? hostPart : "127.0.0.1";
-  const port = Number(portPart) || 9000;
-
-  if (sourceKind === "udp") {
-    if (protocol !== "just_float") {
-      return `import math, socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-t = 0.0
-while True:
-    ch0, ch1 = math.sin(t), math.cos(t)
-    sock.sendto(f"{ch0:.4f},{ch1:.4f}\\n".encode(), ("${host}", ${port}))
-    t += 0.01
-    time.sleep(0.001)`;
-    }
-    return `import math, socket, struct, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-TAIL = b"\\x00\\x00\\x80\\x7f"
-t = 0.0
-while True:
-    pkt = struct.pack("<2f", math.sin(t), math.cos(t)) + TAIL
-    sock.sendto(pkt, ("${host}", ${port}))
-    t += 0.01
-    time.sleep(0.001)`;
-  }
-
-  if (protocol !== "just_float") {
-    return `import math, socket, time
-sock = socket.create_connection(("${host}", ${port}))
-t = 0.0
-while True:
-    sock.sendall(f"{math.sin(t):.4f},{math.cos(t):.4f}\\n".encode())
-    t += 0.01
-    time.sleep(0.001)`;
-  }
-  return `import math, socket, struct, time
-sock = socket.create_connection(("${host}", ${port}))
-TAIL = b"\\x00\\x00\\x80\\x7f"
-t = 0.0
-while True:
-    sock.sendall(struct.pack("<2f", math.sin(t), math.cos(t)) + TAIL)
-    t += 0.01
-    time.sleep(0.001)`;
-}
-
 export function TopBar() {
+  const locale = useAppStore((s) => s.locale);
+  const toggleLocale = useAppStore((s) => s.toggleLocale);
   const theme = useAppStore((s) => s.theme);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const sourceKind = useAppStore((s) => s.sourceKind);
@@ -160,6 +156,12 @@ export function TopBar() {
   const setSelectedPort = useAppStore((s) => s.setSelectedPort);
   const baudRate = useAppStore((s) => s.baudRate);
   const setBaudRate = useAppStore((s) => s.setBaudRate);
+  const dataBits = useAppStore((s) => s.dataBits);
+  const parity = useAppStore((s) => s.parity);
+  const stopBits = useAppStore((s) => s.stopBits);
+  const flowControl = useAppStore((s) => s.flowControl);
+  const setSerialFraming = useAppStore((s) => s.setSerialFraming);
+  const structSchema = useAppStore((s) => s.structSchema);
   const refreshPorts = useAppStore((s) => s.refreshPorts);
   const connected = useAppStore((s) => s.connected);
   const connecting = useAppStore((s) => s.connecting);
@@ -167,10 +169,9 @@ export function TopBar() {
   const disconnect = useAppStore((s) => s.disconnect);
   const paused = useAppStore((s) => s.paused);
   const togglePause = useAppStore((s) => s.togglePause);
-  const activePreset = useAppStore((s) => s.activePreset);
-  const applyPreset = useAppStore((s) => s.applyPreset);
   const layout = useAppStore((s) => s.layout);
-  const addWidget = useAppStore((s) => s.addWidget);
+  const widgets = useAppStore((s) => s.widgets);
+  const addWidgetInstance = useAppStore((s) => s.addWidgetInstance);
   const removeWidget = useAppStore((s) => s.removeWidget);
   const estopArmed = useAppStore((s) => s.estopArmed);
   const estop = useAppStore((s) => s.estop);
@@ -183,31 +184,37 @@ export function TopBar() {
   const openSettings = useAppStore((s) => s.openSettings);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
   const setPaletteOpen = useAppStore((s) => s.setPaletteOpen);
+  const channelCount = useAppStore((s) => s.channelCount);
+  const channelAliases = useAppStore((s) => s.channelAliases);
+  const derivedChannels = useAppStore((s) => s.derivedChannels);
+  const replayActive = useAppStore((s) => s.replay.active);
 
-  const [customBaudMode, setCustomBaudMode] = useState(
-    () => !PRESET_BAUDS.has(baudRate)
-  );
-  const [customBaudInput, setCustomBaudInput] = useState(() => String(baudRate));
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [snippetOpen, setSnippetOpen] = useState(false);
+  const [connOpen, setConnOpen] = useState(false);
+  const [connTab, setConnTab] = useState<"link" | "snippets">("link");
+  const [snippetLang, setSnippetLang] = useState<SnippetLang>("python");
   const [copied, setCopied] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [customBaudMode, setCustomBaudMode] = useState(() => !PRESET_BAUDS.has(baudRate));
+  const [customBaudInput, setCustomBaudInput] = useState(() => String(baudRate));
+  const [, setPreviewTick] = useState(0);
+
+  const connRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const snippetRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!menuOpen && !snippetOpen) return;
+    if (!connOpen && !menuOpen) return;
     const onDocClick = (e: MouseEvent) => {
+      if (connRef.current && !connRef.current.contains(e.target as Node)) {
+        setConnOpen(false);
+      }
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setMenuOpen(false);
-      }
-      if (snippetRef.current && !snippetRef.current.contains(e.target as Node)) {
-        setSnippetOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        setConnOpen(false);
         setMenuOpen(false);
-        setSnippetOpen(false);
       }
     };
     document.addEventListener("mousedown", onDocClick);
@@ -216,7 +223,20 @@ export function TopBar() {
       document.removeEventListener("mousedown", onDocClick);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [menuOpen, snippetOpen]);
+  }, [connOpen, menuOpen]);
+
+  useEffect(() => {
+    if (!connOpen || connTab !== "link") return;
+    let last = 0;
+    const unsub = telemetryBus.subscribe(() => {
+      const now = performance.now();
+      if (now - last >= 150) {
+        last = now;
+        setPreviewTick((n) => (n + 1) % 10000);
+      }
+    });
+    return unsub;
+  }, [connOpen, connTab]);
 
   const filteredPorts = ports.filter((p) =>
     sourceKind === "mock" ? p.portType === "mock" : p.portType !== "mock"
@@ -229,27 +249,53 @@ export function TopBar() {
           badge: p.portType === "mock" ? "SIM" : p.portType.toUpperCase(),
           description: p.description,
         }))
-      : [{ value: "", label: "无可用串口", description: "可切换到 UDP / TCP 或内置仿真" }];
+      : [{ value: "", label: t(locale, "status.noPort") }];
 
   const isNetwork =
     sourceKind === "udp" || sourceKind === "tcp_server" || sourceKind === "tcp_client";
   const isListener = sourceKind === "udp" || sourceKind === "tcp_server";
-  const snippetCode = buildPythonSnippet(sourceKind, networkEndpoint, protocol);
+  const activeProto = sourceKind === "mock" ? "just_float" : protocol;
+  const endpointSummary = isNetwork
+    ? networkEndpoint
+    : selectedPort || t(locale, "status.noPort");
+  const pillMeta =
+    sourceKind === "serial"
+      ? `${SOURCE_BADGE.serial} · ${endpointSummary} · ${baudRate} · ${PROTO_SHORT[activeProto] ?? activeProto}`
+      : `${SOURCE_BADGE[sourceKind] ?? sourceKind.toUpperCase()} · ${endpointSummary} · ${PROTO_SHORT[activeProto] ?? activeProto}`;
+
+  const dotColor = estopArmed
+    ? "var(--danger)"
+    : replayActive
+    ? "var(--accent)"
+    : connected
+    ? "var(--success)"
+    : "var(--text-muted)";
+
+  const snippetCode = buildSnippetByLang(
+    snippetLang,
+    sourceKind,
+    networkEndpoint,
+    activeProto,
+    structSchema
+  );
 
   const copySnippet = async () => {
     try {
       await navigator.clipboard.writeText(snippetCode);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      window.setTimeout(() => setCopied(false), 1500);
     } catch {
       // ignore clipboard errors
     }
   };
 
+  const previewVals = connOpen && connTab === "link" ? telemetryBus.getLatestValues() : [];
+
   return (
     <header className="h-11 flex items-center justify-between gap-2 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] shrink-0 z-30">
+      {/* Left: Brand + Compact Connection Capsule + Connect/Disconnect */}
       <div className="flex items-center gap-2 min-w-0">
-        <div className="flex items-center gap-2 select-none shrink-0">
+        <div className="flex items-center gap-1.5 select-none shrink-0">
           <div className="w-6 h-6 rounded-md flex items-center justify-center border border-[var(--border-strong)] bg-[var(--bg-elevated)]">
             <Activity className="w-3.5 h-3.5 text-[var(--text-primary)]" />
           </div>
@@ -260,188 +306,367 @@ export function TopBar() {
 
         <div className="h-4 w-px bg-[var(--border-subtle)] shrink-0" />
 
-        <div className="flex items-center gap-1.5">
-          <CustomSelect
-            value={sourceKind}
-            options={SOURCE_OPTIONS}
-            onChange={(v) => setSourceKind(v as SourceKind)}
-            disabled={connected}
-            className="w-[96px]"
-            menuWidthClass="w-72"
-          />
-
-          {isNetwork ? (
-            <div className="flex items-center gap-1">
-              <input
-                type="text"
-                disabled={connected}
-                value={networkEndpoint}
-                onChange={(e) => setNetworkEndpoint(e.target.value)}
-                placeholder="127.0.0.1:9000"
-                className="h-7 w-[136px] px-2.5 rounded-md border border-[var(--border-subtle)] focus:border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-num text-[var(--text-primary)] outline-none disabled:opacity-50"
-              />
-
-              <div ref={snippetRef} className="relative">
-                <button
-                  type="button"
-                  onClick={() => setSnippetOpen((v) => !v)}
-                  title="查看 Python 推流接入代码"
-                  className="h-7 w-7 flex items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
-                >
-                  <Code2 className="w-3.5 h-3.5" />
-                </button>
-
-                {snippetOpen && (
-                  <div className="absolute left-0 mt-1.5 w-[410px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-2.5 z-50 space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-[var(--text-primary)]">
-                        Python 推流示例 ({sourceKind.toUpperCase()} · {protocol})
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => void copySnippet()}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] cursor-pointer"
-                      >
-                        {copied ? (
-                          <>
-                            <Check className="w-3 h-3 text-[var(--success)]" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="w-3 h-3" />
-                            <span>复制</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                    <pre className="p-2 rounded bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-terminal text-[11px] leading-4 text-[var(--text-secondary)] overflow-x-auto select-all">
-                      {snippetCode}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            </div>
-          ) : (
-            <>
-              <CustomSelect
-                value={selectedPort}
-                options={portOptions}
-                onChange={setSelectedPort}
-                disabled={connected}
-                className="w-[138px] 2xl:w-[172px]"
-                menuWidthClass="w-80"
-              />
-              {sourceKind === "serial" && (
-                <>
-                  <button
-                    type="button"
-                    disabled={connected}
-                    onClick={() => void refreshPorts()}
-                    title="刷新串口列表"
-                    className="h-7 w-7 flex items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-45 cursor-pointer transition"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" />
-                  </button>
-                  <CustomSelect
-                    value={customBaudMode ? "custom" : String(baudRate)}
-                    options={BAUD_OPTIONS}
-                    onChange={(v) => {
-                      if (v === "custom") {
-                        setCustomBaudInput(String(baudRate));
-                        setCustomBaudMode(true);
-                      } else {
-                        setCustomBaudMode(false);
-                        setBaudRate(Number(v));
-                      }
-                    }}
-                    disabled={connected}
-                    className="w-[96px]"
-                    menuWidthClass="w-56"
-                  />
-                  {customBaudMode && (
-                    <input
-                      type="number"
-                      min={300}
-                      max={12000000}
-                      disabled={connected}
-                      value={customBaudInput}
-                      onChange={(e) => {
-                        setCustomBaudInput(e.target.value);
-                        const parsed = Number(e.target.value);
-                        if (Number.isFinite(parsed) && parsed >= 300) {
-                          setBaudRate(Math.round(parsed));
-                        }
-                      }}
-                      title="自定义波特率"
-                      className="h-7 w-[82px] px-2 rounded-md border border-[var(--border-subtle)] focus:border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-num text-[var(--text-primary)] outline-none disabled:opacity-45"
-                    />
-                  )}
-                </>
-              )}
-            </>
-          )}
-
-          <CustomSelect
-            value={sourceKind === "mock" ? "just_float" : protocol}
-            options={PROTOCOL_OPTIONS}
-            onChange={(v) => setProtocol(v as StreamProtocol)}
-            disabled={connected || sourceKind === "mock"}
-            className="w-[98px]"
-            menuWidthClass="w-64"
-          />
-
+        <div ref={connRef} className="relative min-w-0">
           <button
             type="button"
-            disabled={connecting}
-            onClick={() => void (connected ? disconnect() : connect())}
-            className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md text-xs font-medium cursor-pointer transition shrink-0"
-            style={{
-              backgroundColor: connected ? "var(--bg-elevated)" : "var(--primary)",
-              color: connected ? "var(--text-primary)" : "var(--primary-fg)",
-              border: connected
-                ? "1px solid var(--border-strong)"
-                : "1px solid transparent",
-            }}
+            onClick={() => setConnOpen((v) => !v)}
+            title={t(locale, "topbar.connTooltip")}
+            className="h-7 inline-flex items-center gap-2 px-2.5 rounded-md border border-[var(--border-subtle)] hover:border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-num text-[var(--text-primary)] max-w-[380px] cursor-pointer transition"
           >
-            {connected ? (
-              <>
-                <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)] animate-pulse" />
-                <Unplug className="w-3.5 h-3.5 text-[var(--danger)]" />
-                <span>{isListener ? "停止" : "断开"}</span>
-              </>
-            ) : (
-              <>
-                <Plug className="w-3.5 h-3.5" />
-                <span>
-                  {connecting ? "启动中" : isListener ? "监听" : "连接"}
-                </span>
-              </>
-            )}
+            <span
+              className="w-1.5 h-1.5 rounded-full shrink-0"
+              style={{ backgroundColor: dotColor }}
+            />
+            <span className="truncate">{pillMeta}</span>
+            <ChevronDown className="w-3 h-3 text-[var(--text-muted)] shrink-0" />
           </button>
-        </div>
-      </div>
 
-      {/* Center: Layout Presets */}
-      <div className="hidden xl:flex items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-xs shrink-0">
-        {PRESET_TABS.map((p) => {
-          const active = activePreset === p.id;
-          return (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => applyPreset(p.id)}
-              className="px-1.5 2xl:px-2 py-1 rounded-[5px] font-medium cursor-pointer transition"
-              style={{
-                backgroundColor: active ? "var(--bg-elevated)" : "transparent",
-                color: active ? "var(--text-primary)" : "var(--text-muted)",
-                boxShadow: active ? "var(--specular-top)" : "none",
-              }}
-            >
-              {p.label}
-            </button>
-          );
-        })}
+          {connOpen && (
+            <div className="absolute left-0 mt-1.5 w-[440px] max-w-[92vw] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-3 z-50 space-y-3">
+              <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  {t(locale, "topbar.connTitle")}
+                </span>
+                <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setConnTab("link")}
+                    className="px-2 py-0.5 rounded font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: connTab === "link" ? "var(--bg-elevated)" : "transparent",
+                      color: connTab === "link" ? "var(--text-primary)" : "var(--text-muted)",
+                    }}
+                  >
+                    {t(locale, "topbar.tabConn")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConnTab("snippets")}
+                    className="px-2 py-0.5 rounded font-medium cursor-pointer"
+                    style={{
+                      backgroundColor:
+                        connTab === "snippets" ? "var(--bg-elevated)" : "transparent",
+                      color: connTab === "snippets" ? "var(--text-primary)" : "var(--text-muted)",
+                    }}
+                  >
+                    {t(locale, "topbar.tabSnippets")}
+                  </button>
+                </div>
+              </div>
+
+              {connTab === "link" ? (
+                <div className="space-y-3 text-xs">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[var(--text-muted)]">
+                        {t(locale, "topbar.source")}
+                      </label>
+                      <CustomSelect
+                        value={sourceKind}
+                        options={SOURCE_OPTIONS}
+                        onChange={(v) => setSourceKind(v as SourceKind)}
+                        disabled={connected}
+                        className="w-full"
+                        menuWidthClass="w-64"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[var(--text-muted)]">
+                        {t(locale, "topbar.protocol")}
+                      </label>
+                      <CustomSelect
+                        value={activeProto}
+                        options={PROTOCOL_OPTIONS}
+                        onChange={(v) => setProtocol(v as StreamProtocol)}
+                        disabled={connected || sourceKind === "mock"}
+                        className="w-full"
+                        menuWidthClass="w-64"
+                      />
+                    </div>
+                  </div>
+
+                  {isNetwork ? (
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-[var(--text-muted)]">
+                        {t(locale, "topbar.endpoint")}
+                      </label>
+                      <input
+                        type="text"
+                        disabled={connected}
+                        value={networkEndpoint}
+                        onChange={(e) => setNetworkEndpoint(e.target.value)}
+                        placeholder="127.0.0.1:9000"
+                        className="h-7 w-full px-2.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs outline-none disabled:opacity-50"
+                      />
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      <div className="flex items-end gap-1.5">
+                        <div className="flex-1 space-y-1 min-w-0">
+                          <label className="text-[11px] text-[var(--text-muted)]">
+                            {t(locale, "topbar.port")}
+                          </label>
+                          <CustomSelect
+                            value={selectedPort}
+                            options={portOptions}
+                            onChange={setSelectedPort}
+                            disabled={connected}
+                            className="w-full"
+                            menuWidthClass="w-80"
+                          />
+                        </div>
+                        {sourceKind === "serial" && (
+                          <button
+                            type="button"
+                            disabled={connected}
+                            onClick={() => void refreshPorts()}
+                            title={t(locale, "common.refresh")}
+                            className="h-7 w-7 flex items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] disabled:opacity-45 cursor-pointer shrink-0"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      {sourceKind === "serial" && (
+                        <>
+                          <div className="grid grid-cols-2 gap-2.5">
+                            <div className="space-y-1">
+                              <label className="text-[11px] text-[var(--text-muted)]">
+                                {t(locale, "topbar.baudRate")}
+                              </label>
+                              <CustomSelect
+                                value={customBaudMode ? "custom" : String(baudRate)}
+                                options={BAUD_OPTIONS}
+                                onChange={(v) => {
+                                  if (v === "custom") {
+                                    setCustomBaudInput(String(baudRate));
+                                    setCustomBaudMode(true);
+                                  } else {
+                                    setCustomBaudMode(false);
+                                    setBaudRate(Number(v));
+                                  }
+                                }}
+                                disabled={connected}
+                                className="w-full"
+                                menuWidthClass="w-56"
+                              />
+                            </div>
+                            {customBaudMode && (
+                              <div className="space-y-1">
+                                <label className="text-[11px] text-[var(--text-muted)]">
+                                  {t(locale, "topbar.customBaud")}
+                                </label>
+                                <input
+                                  type="number"
+                                  min={300}
+                                  max={12000000}
+                                  disabled={connected}
+                                  value={customBaudInput}
+                                  onChange={(e) => {
+                                    setCustomBaudInput(e.target.value);
+                                    const parsed = Number(e.target.value);
+                                    if (Number.isFinite(parsed) && parsed >= 300) {
+                                      setBaudRate(Math.round(parsed));
+                                    }
+                                  }}
+                                  className="h-7 w-full px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-num text-xs outline-none disabled:opacity-45"
+                                />
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="grid grid-cols-4 gap-1.5">
+                            <div className="space-y-1">
+                              <label className="text-[10px] text-[var(--text-muted)]">
+                                {t(locale, "topbar.dataBits")}
+                              </label>
+                              <CustomSelect
+                                value={String(dataBits)}
+                                options={DATA_BITS_OPTIONS}
+                                onChange={(v) =>
+                                  setSerialFraming({ dataBits: Number(v) as SerialDataBits })
+                                }
+                                disabled={connected}
+                                className="w-full"
+                                menuWidthClass="w-20"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[10px] text-[var(--text-muted)]">
+                                {t(locale, "topbar.parity")}
+                              </label>
+                              <CustomSelect
+                                value={parity}
+                                options={PARITY_OPTIONS}
+                                onChange={(v) =>
+                                  setSerialFraming({ parity: v as SerialParity })
+                                }
+                                disabled={connected}
+                                className="w-full"
+                                menuWidthClass="w-24"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[10px] text-[var(--text-muted)]">
+                                {t(locale, "topbar.stopBits")}
+                              </label>
+                              <CustomSelect
+                                value={String(stopBits)}
+                                options={STOP_BITS_OPTIONS}
+                                onChange={(v) =>
+                                  setSerialFraming({ stopBits: Number(v) as SerialStopBits })
+                                }
+                                disabled={connected}
+                                className="w-full"
+                                menuWidthClass="w-20"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[10px] text-[var(--text-muted)]">
+                                {t(locale, "topbar.flowControl")}
+                              </label>
+                              <CustomSelect
+                                value={flowControl}
+                                options={FLOW_OPTIONS}
+                                onChange={(v) =>
+                                  setSerialFraming({ flowControl: v as SerialFlowControl })
+                                }
+                                disabled={connected}
+                                className="w-full"
+                                menuWidthClass="w-28"
+                              />
+                            </div>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="pt-2 border-t border-[var(--border-subtle)] space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-[var(--text-muted)]">
+                        {t(locale, "topbar.livePreview")}
+                      </span>
+                      <span className="font-num text-[var(--text-muted)]">
+                        {channelCount} CH
+                      </span>
+                    </div>
+                    {telemetryBus.hasData() ? (
+                      <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto p-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+                        {Array.from({ length: Math.min(channelCount, 12) }, (_, i) => (
+                          <span
+                            key={i}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[10px] font-num"
+                          >
+                            <span
+                              className="w-1.5 h-1.5 rounded-full"
+                              style={{ backgroundColor: `var(${getChannelColorVar(i)})` }}
+                            />
+                            <span className="text-[var(--text-muted)]">
+                              {getChannelLabel(i, channelAliases, derivedChannels)}
+                            </span>
+                            <span className="text-[var(--text-primary)]">
+                              {(previewVals[i] ?? 0).toFixed(3)}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="p-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] text-[var(--text-muted)]">
+                        {t(locale, "topbar.livePreviewEmpty")}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <div className="inline-flex rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5 text-[11px]">
+                      {(
+                        [
+                          { id: "python", label: "Python" },
+                          { id: "stm32", label: "STM32 C" },
+                          { id: "arduino", label: "Arduino" },
+                        ] as const
+                      ).map((lang) => (
+                        <button
+                          key={lang.id}
+                          type="button"
+                          onClick={() => setSnippetLang(lang.id)}
+                          className="px-2 py-0.5 rounded font-medium cursor-pointer"
+                          style={{
+                            backgroundColor:
+                              snippetLang === lang.id ? "var(--bg-elevated)" : "transparent",
+                            color:
+                              snippetLang === lang.id
+                                ? "var(--text-primary)"
+                                : "var(--text-muted)",
+                          }}
+                        >
+                          {lang.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void copySnippet()}
+                      className="h-6 inline-flex items-center gap-1 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] cursor-pointer"
+                    >
+                      {copied ? (
+                        <>
+                          <Check className="w-3 h-3 text-[var(--success)]" />
+                          <span>{t(locale, "common.copied")}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" />
+                          <span>{t(locale, "common.copy")}</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                  <pre className="p-2.5 rounded-md bg-[var(--bg-canvas)] border border-[var(--border-subtle)] font-terminal text-[10.5px] leading-4 text-[var(--text-secondary)] overflow-x-auto max-h-64 select-all">
+                    {snippetCode}
+                  </pre>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={connecting}
+          onClick={() => void (connected ? disconnect() : connect())}
+          className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md text-xs font-medium cursor-pointer transition shrink-0"
+          style={{
+            backgroundColor: connected ? "var(--bg-elevated)" : "var(--primary)",
+            color: connected ? "var(--text-primary)" : "var(--primary-fg)",
+            border: connected
+              ? "1px solid var(--border-strong)"
+              : "1px solid transparent",
+          }}
+        >
+          {connected ? (
+            <>
+              <Unplug className="w-3.5 h-3.5 text-[var(--danger)]" />
+              <span>{isListener ? t(locale, "common.stop") : t(locale, "common.disconnect")}</span>
+            </>
+          ) : (
+            <>
+              <Plug className="w-3.5 h-3.5" />
+              <span>
+                {connecting
+                  ? t(locale, "common.connecting")
+                  : isListener
+                  ? t(locale, "common.listen")
+                  : t(locale, "common.connect")}
+              </span>
+            </>
+          )}
+        </button>
       </div>
 
       {/* Right Actions */}
@@ -451,15 +676,13 @@ export function TopBar() {
           onClick={() => void toggleRecording()}
           disabled={!connected && !recording}
           title={
-            recording
-              ? "停止无损录制并保存 .mcap (Ctrl+R)"
-              : "开始后台无损录制 .mcap (Ctrl+R)"
+            recording ? t(locale, "topbar.recordStopTip") : t(locale, "topbar.recordStartTip")
           }
           className="h-7 inline-flex items-center gap-1.5 px-2 rounded-md border text-xs font-num font-medium cursor-pointer transition disabled:opacity-40"
           style={{
             borderColor: recording ? "var(--danger)" : "var(--border-subtle)",
             backgroundColor: recording ? "var(--danger-soft)" : "var(--bg-elevated)",
-            color: recording ? "var(--danger)" : "var(--text-secondary)",
+            color: recording ? "var(--danger)" : "var(--text-primary)",
           }}
         >
           <span
@@ -468,73 +691,106 @@ export function TopBar() {
               backgroundColor: recording ? "var(--danger)" : "var(--text-muted)",
             }}
           />
-          <span>{recording ? formatElapsed(recordingElapsedMs) : "REC"}</span>
+          <span>{recording ? formatElapsed(recordingElapsedMs) : t(locale, "topbar.record")}</span>
         </button>
 
         {recording && (
           <button
             type="button"
             onClick={() => void addMarker("marker", "")}
-            title="添加事件标记 Tag (快捷键 M)"
-            className="h-7 inline-flex items-center gap-1 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-num text-[var(--text-primary)] cursor-pointer transition"
+            title={t(locale, "topbar.tagTip")}
+            className="h-7 inline-flex items-center gap-1 px-2 rounded-md border border-[var(--accent)]/50 bg-[var(--accent-soft)] text-xs font-medium text-[var(--accent)] cursor-pointer transition"
           >
-            <Flag className="w-3 h-3 text-[var(--accent)]" />
-            <span className="hidden sm:inline">Tag</span>
+            <Flag className="w-3 h-3" />
+            <span>{t(locale, "topbar.tag")}</span>
           </button>
         )}
 
         <button
           type="button"
           onClick={togglePause}
-          title={paused ? "恢复波形刷新 (Space)" : "暂停波形刷新 (Space)"}
-          className="h-7 inline-flex items-center gap-1 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-medium cursor-pointer transition"
+          title="Space"
+          className="h-7 inline-flex items-center gap-1.5 px-2 rounded-md border text-xs font-medium cursor-pointer transition"
           style={{
-            color: paused ? "var(--warning)" : "var(--text-secondary)",
+            borderColor: paused ? "var(--warning)" : "var(--border-subtle)",
+            backgroundColor: paused ? "var(--warning-soft)" : "var(--bg-elevated)",
+            color: paused ? "var(--warning)" : "var(--text-primary)",
           }}
         >
           {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-          <span className="hidden sm:inline">{paused ? "继续" : "暂停"}</span>
+          <span className="hidden sm:inline">
+            {paused ? t(locale, "topbar.resume") : t(locale, "topbar.pause")}
+          </span>
         </button>
 
+        {/* Widgets Dropdown (supports multi-instance additions) */}
         <div ref={menuRef} className="relative">
           <button
             type="button"
             onClick={() => setMenuOpen((v) => !v)}
-            className="h-7 inline-flex items-center gap-1 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+            className="h-7 inline-flex items-center gap-1.5 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition"
           >
             <LayoutGrid className="w-3.5 h-3.5" />
-            <span>控件</span>
+            <span className="hidden sm:inline">{t(locale, "topbar.widgets")}</span>
           </button>
 
           {menuOpen && (
-            <div className="absolute right-0 mt-1.5 w-64 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-1.5 z-50 text-xs space-y-0.5">
-              <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
-                画布可选控件 (24 列吸附)
+            <div className="absolute right-0 mt-1.5 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-1.5 z-50 space-y-0.5">
+              <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
+                {t(locale, "topbar.widgetsAdd")}
               </div>
               {WIDGET_CATALOG.map((w) => {
-                const exists = layout.some((item) => item.i === w.id);
+                const label = locale === "en-US" ? w.titleEn : w.title;
+                if (w.multiInstance) {
+                  const count = layout.filter(
+                    (x) => widgets[x.i]?.kind === w.kind
+                  ).length;
+                  return (
+                    <button
+                      key={w.kind}
+                      type="button"
+                      onClick={() => {
+                        addWidgetInstance(w.kind);
+                        setMenuOpen(false);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-[var(--bg-elevated)] text-xs cursor-pointer transition"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <WidgetKindIcon kind={w.kind} />
+                        <span className="truncate text-[var(--text-primary)]">{label}</span>
+                        {count > 0 && (
+                          <span className="px-1 rounded bg-[var(--bg-elevated)] border border-[var(--border-subtle)] text-[10px] font-num text-[var(--text-muted)]">
+                            {count}
+                          </span>
+                        )}
+                      </span>
+                      <Plus className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                    </button>
+                  );
+                }
+
+                const existingItem = layout.find(
+                  (x) => x.i === w.kind || widgets[x.i]?.kind === w.kind
+                );
+                const enabled = Boolean(existingItem);
                 return (
                   <div
-                    key={w.id}
-                    onClick={() => {
-                      if (exists) removeWidget(w.id);
-                      else addWidget(w.id);
-                    }}
-                    className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-[var(--bg-elevated)] cursor-pointer transition"
+                    key={w.kind}
+                    className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-[var(--bg-elevated)] text-xs"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <WidgetIcon id={w.id} />
-                      <span className="truncate text-[var(--text-primary)]">
-                        {w.title}
-                      </span>
-                    </div>
+                    <span className="flex items-center gap-2 min-w-0">
+                      <WidgetKindIcon kind={w.kind} />
+                      <span className="truncate text-[var(--text-primary)]">{label}</span>
+                    </span>
                     <Switch
-                      checked={exists}
-                      onChange={(next) => {
-                        if (next) addWidget(w.id);
-                        else removeWidget(w.id);
+                      checked={enabled}
+                      onChange={(checked) => {
+                        if (checked) {
+                          addWidgetInstance(w.kind);
+                        } else if (existingItem) {
+                          removeWidget(existingItem.i);
+                        }
                       }}
-                      ariaLabel={w.title}
                     />
                   </div>
                 );
@@ -543,48 +799,47 @@ export function TopBar() {
           )}
         </div>
 
-        {agentBridgeConfig.enabled && (
-          <button
-            type="button"
-            onClick={() => openSettings("agent")}
-            title="Agent / MCP 桥接状态与安全策略"
-            className="hidden md:inline-flex h-7 items-center gap-1 px-2 rounded-md border text-[10px] font-num font-medium cursor-pointer transition"
+        <button
+          type="button"
+          onClick={() => openSettings("agent")}
+          title="External API / MCP"
+          className="h-7 hidden md:inline-flex items-center gap-1.5 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-num cursor-pointer transition"
+        >
+          <span
+            className="w-1.5 h-1.5 rounded-full"
             style={{
-              borderColor: agentBridgeStatus?.estopLocked
-                ? "var(--danger)"
-                : agentBridgeConfig.txPolicy === "whitelist_auto"
-                ? "var(--warning)"
-                : "var(--border-subtle)",
-              backgroundColor: agentBridgeStatus?.estopLocked
-                ? "var(--danger-soft)"
-                : agentBridgeConfig.txPolicy === "whitelist_auto"
-                ? "var(--warning-soft)"
-                : "var(--bg-canvas)",
-              color: agentBridgeStatus?.estopLocked
-                ? "var(--danger)"
-                : agentBridgeConfig.txPolicy === "whitelist_auto"
-                ? "var(--warning)"
-                : agentBridgeConfig.txPolicy === "confirm"
-                ? "var(--accent)"
+              backgroundColor: agentBridgeStatus?.running
+                ? agentBridgeConfig.txPolicy === "whitelist_auto"
+                  ? "var(--warning)"
+                  : "var(--success)"
                 : "var(--text-muted)",
             }}
-          >
-            <span>
-              {agentBridgeStatus?.estopLocked
-                ? "MCP · LOCKED"
-                : agentBridgeConfig.txPolicy === "disabled"
-                ? "MCP · RO"
+          />
+          <span className="text-[var(--text-secondary)]">
+            {agentBridgeStatus?.running
+              ? agentBridgeConfig.txPolicy === "disabled"
+                ? "API·RO"
                 : agentBridgeConfig.txPolicy === "confirm"
-                ? "MCP · ASK"
-                : "MCP · TX"}
-            </span>
-          </button>
-        )}
+                ? "API·CFM"
+                : "API·AUTO"
+              : "API·OFF"}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleLocale}
+          title={t(locale, "settings.language")}
+          className="h-7 inline-flex items-center gap-1 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-num text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+        >
+          <Languages className="w-3.5 h-3.5" />
+          <span>{t(locale, "topbar.langToggle")}</span>
+        </button>
 
         <button
           type="button"
           onClick={() => setSettingsOpen(true)}
-          title="工作区与协议设置"
+          title={t(locale, "topbar.settings")}
           className="h-7 w-7 flex items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
         >
           <Settings className="w-3.5 h-3.5" />
@@ -593,8 +848,8 @@ export function TopBar() {
         <button
           type="button"
           onClick={() => setPaletteOpen(true)}
-          title="全局命令面板 (Ctrl+K)"
-          className="hidden lg:inline-flex h-7 items-center px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)] text-[11px] font-num text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
+          title={t(locale, "topbar.palette")}
+          className="h-7 hidden lg:inline-flex items-center px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-num text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
         >
           Ctrl+K
         </button>
@@ -602,7 +857,7 @@ export function TopBar() {
         <button
           type="button"
           onClick={toggleTheme}
-          title="切换暗/亮主题"
+          title="Dark / Light"
           className="h-7 w-7 flex items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
         >
           {theme === "dark" ? (
@@ -612,20 +867,18 @@ export function TopBar() {
           )}
         </button>
 
-        <div className="h-4 w-px bg-[var(--border-subtle)] mx-0.5" />
-
         <button
           type="button"
           onClick={() => void estop()}
-          className="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md text-xs font-semibold tracking-wide cursor-pointer active:scale-95 transition"
+          className="h-7 inline-flex items-center gap-1 px-2.5 rounded-md border text-xs font-semibold tracking-wide cursor-pointer transition"
           style={{
+            borderColor: estopArmed ? "var(--danger)" : "rgba(239,68,68,0.45)",
             backgroundColor: estopArmed ? "var(--danger)" : "var(--danger-soft)",
             color: estopArmed ? "#ffffff" : "var(--danger)",
-            border: "1px solid color-mix(in srgb, var(--danger) 40%, transparent)",
           }}
         >
           <OctagonAlert className="w-3.5 h-3.5" />
-          <span>E-STOP</span>
+          <span>{t(locale, "topbar.estop")}</span>
         </button>
       </div>
     </header>

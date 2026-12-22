@@ -157,6 +157,9 @@ pub enum TelemetryEvent {
     RawHex {
         bytes: Vec<u8>,
     },
+    ChannelNames {
+        names: Vec<String>,
+    },
     Status {
         state: String,
         message: String,
@@ -1498,6 +1501,10 @@ impl StreamPipeline {
 
         let (frames, logs) = self.decoder.push_bytes(bytes);
 
+        if let Some(names) = self.decoder.take_detected_names() {
+            let _ = on_event.send(TelemetryEvent::ChannelNames { names });
+        }
+
         for line in logs {
             self.agent_state.push_log("INFO", &line);
             let _ = on_event.send(TelemetryEvent::Log {
@@ -1526,6 +1533,11 @@ impl StreamPipeline {
         for (i, frame) in frames.into_iter().enumerate() {
             let n = frame.len().min(MAX_STREAM_CHANNELS);
             if n > self.detected_channels {
+                // Backfill earlier frames in the current batch so channel slices stay aligned
+                let prev_len = self.batch_t.len();
+                for ch_idx in self.detected_channels..n {
+                    self.batch_ch[ch_idx].resize(prev_len, 0.0);
+                }
                 self.detected_channels = n;
             }
 
@@ -1585,7 +1597,7 @@ impl StreamPipeline {
                 .batch_ch
                 .iter_mut()
                 .enumerate()
-                .take(MAX_STREAM_CHANNELS)
+                .take(self.detected_channels)
             {
                 buf.push(frame.get(ch_idx).copied().unwrap_or(0.0));
             }

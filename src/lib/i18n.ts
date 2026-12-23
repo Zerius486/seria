@@ -49,6 +49,12 @@ const ZH_CN = {
   "topbar.estop": "E-STOP",
   "topbar.langToggle": "EN",
 
+  // Window controls
+  "window.minimize": "最小化",
+  "window.maximize": "最大化",
+  "window.restore": "向下还原",
+  "window.close": "关闭窗口",
+
   // TabBar
   "tabs.newTab": "新建标签页",
   "tabs.closeTab": "关闭标签页",
@@ -172,6 +178,12 @@ const EN_US: Record<I18nKey, string> = {
   "topbar.palette": "Command Palette",
   "topbar.estop": "E-STOP",
   "topbar.langToggle": "中",
+
+  // Window controls
+  "window.minimize": "Minimize",
+  "window.maximize": "Maximize",
+  "window.restore": "Restore",
+  "window.close": "Close",
 
   // TabBar
   "tabs.newTab": "New Tab",

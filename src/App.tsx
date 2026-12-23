@@ -10,9 +10,11 @@ import { StatusBar } from "./components/StatusBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { CommandPalette } from "./components/CommandPalette";
 import { ToastHost } from "./components/ToastHost";
+import { WindowResizeHandles } from "./components/WindowResizeHandles";
 import { t } from "./lib/i18n";
 import { isTauriRuntime } from "./lib/ipc";
 import { applyShowcaseScene, getShowcaseScene } from "./lib/demoShowcase";
+import { useWindowFrame } from "./lib/useWindowFrame";
 import { useAppStore } from "./stores/useAppStore";
 import type { PendingAgentAction } from "./types/telemetry";
 
@@ -45,6 +47,7 @@ export function App() {
   const importWorkspaceJson = useAppStore((s) => s.importWorkspaceJson);
 
   const [dragActive, setDragActive] = useState(false);
+  const windowFrame = useWindowFrame();
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -249,8 +252,19 @@ export function App() {
   ]);
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] relative">
-      <TopBar />
+    <div
+      className={`h-screen w-screen flex flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)] relative ${
+        windowFrame.isTauri && !windowFrame.isMaximized
+          ? "border border-[var(--border-strong)]"
+          : ""
+      }`}
+    >
+      <WindowResizeHandles
+        isTauri={windowFrame.isTauri}
+        isMaximized={windowFrame.isMaximized}
+        onResizeStart={windowFrame.startResizeDragging}
+      />
+      <TopBar windowFrame={windowFrame} />
       <TabBar />
       <ReplayBar />
 

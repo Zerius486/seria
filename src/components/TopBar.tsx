@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type MouseEvent as ReactMouseEvent, useEffect, useRef, useState } from "react";
 import {
   Activity,
   AudioWaveform,
@@ -30,6 +30,7 @@ import { Switch } from "./ui/Switch";
 import { buildSnippetByLang, type SnippetLang } from "../lib/codeSnippets";
 import { t } from "../lib/i18n";
 import { getChannelColorVar, getChannelLabel, telemetryBus } from "../lib/telemetryBus";
+import type { WindowFrameState } from "../lib/useWindowFrame";
 import { useAppStore, WIDGET_CATALOG } from "../stores/useAppStore";
 import type {
   SerialDataBits,
@@ -140,7 +141,7 @@ function WidgetKindIcon({ kind }: { kind: WidgetKind }) {
   }
 }
 
-export function TopBar() {
+export function TopBar({ windowFrame }: { windowFrame: WindowFrameState }) {
   const locale = useAppStore((s) => s.locale);
   const toggleLocale = useAppStore((s) => s.toggleLocale);
   const theme = useAppStore((s) => s.theme);
@@ -291,10 +292,33 @@ export function TopBar() {
 
   const previewVals = connOpen && connTab === "link" ? telemetryBus.getLatestValues() : [];
 
+  const handleHeaderMouseDown = (e: ReactMouseEvent<HTMLElement>) => {
+    if (!windowFrame.isTauri || e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target?.closest(
+        'button, a, input, select, textarea, [role="button"], [data-no-drag]'
+      )
+    ) {
+      return;
+    }
+    if (e.detail === 2) {
+      e.preventDefault();
+      void windowFrame.toggleMaximize();
+    } else if (e.detail === 1) {
+      void windowFrame.startDragging();
+    }
+  };
+
   return (
-    <header className="h-11 flex items-center justify-between gap-2 px-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] shrink-0 z-30">
+    <header
+      onMouseDown={handleHeaderMouseDown}
+      className={`h-[42px] flex items-center gap-2 pl-3 ${
+        windowFrame.showWindowControls ? "pr-0" : "pr-3"
+      } border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] shrink-0 z-30 select-none`}
+    >
       {/* Left: Brand + Compact Connection Capsule + Connect/Disconnect */}
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex items-center gap-2 min-w-0 shrink">
         <div className="flex items-center gap-1.5 select-none shrink-0">
           <div className="w-6 h-6 rounded-md flex items-center justify-center border border-[var(--border-strong)] bg-[var(--bg-elevated)]">
             <Activity className="w-3.5 h-3.5 text-[var(--text-primary)]" />
@@ -311,7 +335,7 @@ export function TopBar() {
             type="button"
             onClick={() => setConnOpen((v) => !v)}
             title={t(locale, "topbar.connTooltip")}
-            className="h-7 inline-flex items-center gap-2 px-2.5 rounded-md border border-[var(--border-subtle)] hover:border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-num text-[var(--text-primary)] max-w-[380px] cursor-pointer transition"
+            className="h-7 inline-flex items-center gap-2 px-2.5 rounded-md border border-[var(--border-subtle)] hover:border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-num text-[var(--text-primary)] max-w-[180px] lg:max-w-[260px] xl:max-w-[360px] cursor-pointer transition"
           >
             <span
               className="w-1.5 h-1.5 rounded-full shrink-0"
@@ -322,7 +346,10 @@ export function TopBar() {
           </button>
 
           {connOpen && (
-            <div className="absolute left-0 mt-1.5 w-[440px] max-w-[92vw] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-3 z-50 space-y-3">
+            <div
+              data-no-drag
+              className="absolute left-0 mt-1.5 w-[440px] max-w-[92vw] rounded-xl border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-3 z-50 space-y-3 select-text"
+            >
               <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                   {t(locale, "topbar.connTitle")}
@@ -669,6 +696,9 @@ export function TopBar() {
         </button>
       </div>
 
+      {/* Dedicated center drag zone */}
+      <div className="flex-1 min-w-[20px] h-full" />
+
       {/* Right Actions */}
       <div className="flex items-center gap-1.5 shrink-0">
         <button
@@ -718,7 +748,7 @@ export function TopBar() {
           }}
         >
           {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
-          <span className="hidden sm:inline">
+          <span className="hidden xl:inline">
             {paused ? t(locale, "topbar.resume") : t(locale, "topbar.pause")}
           </span>
         </button>
@@ -731,11 +761,14 @@ export function TopBar() {
             className="h-7 inline-flex items-center gap-1.5 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-xs font-medium text-[var(--text-primary)] cursor-pointer transition"
           >
             <LayoutGrid className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{t(locale, "topbar.widgets")}</span>
+            <span className="hidden xl:inline">{t(locale, "topbar.widgets")}</span>
           </button>
 
           {menuOpen && (
-            <div className="absolute right-0 mt-1.5 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-1.5 z-50 space-y-0.5">
+            <div
+              data-no-drag
+              className="absolute right-0 mt-1.5 w-60 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] shadow-[var(--shadow-popover)] p-1.5 z-50 space-y-0.5"
+            >
               <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)]">
                 {t(locale, "topbar.widgetsAdd")}
               </div>
@@ -803,7 +836,7 @@ export function TopBar() {
           type="button"
           onClick={() => openSettings("agent")}
           title="External API / MCP"
-          className="h-7 hidden md:inline-flex items-center gap-1.5 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-num cursor-pointer transition"
+          className="h-7 hidden xl:inline-flex items-center gap-1.5 px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-num cursor-pointer transition"
         >
           <span
             className="w-1.5 h-1.5 rounded-full"
@@ -849,7 +882,7 @@ export function TopBar() {
           type="button"
           onClick={() => setPaletteOpen(true)}
           title={t(locale, "topbar.palette")}
-          className="h-7 hidden lg:inline-flex items-center px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-num text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
+          className="h-7 hidden xl:inline-flex items-center px-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] font-num text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer transition"
         >
           Ctrl+K
         </button>
@@ -881,6 +914,87 @@ export function TopBar() {
           <span>{t(locale, "topbar.estop")}</span>
         </button>
       </div>
+
+      {windowFrame.showWindowControls && (
+        <div className="flex items-stretch h-full shrink-0" data-no-drag>
+          <div className="ml-1.5 h-4 w-px bg-[var(--border-subtle)] self-center shrink-0" />
+          <button
+            type="button"
+            onClick={() => void windowFrame.minimize()}
+            title={t(locale, "window.minimize")}
+            aria-label={t(locale, "window.minimize")}
+            className="w-11 h-full flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <path d="M0 5h10" stroke="currentColor" strokeWidth="1" fill="none" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            onClick={() => void windowFrame.toggleMaximize()}
+            title={
+              windowFrame.isMaximized
+                ? t(locale, "window.restore")
+                : t(locale, "window.maximize")
+            }
+            aria-label={
+              windowFrame.isMaximized
+                ? t(locale, "window.restore")
+                : t(locale, "window.maximize")
+            }
+            className="w-11 h-full flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
+          >
+            {windowFrame.isMaximized ? (
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <path
+                  d="M2.5 2.5V0.5h7v7h-2"
+                  stroke="currentColor"
+                  strokeWidth="1"
+                  fill="none"
+                />
+                <rect
+                  x="0.5"
+                  y="2.5"
+                  width="7"
+                  height="7"
+                  stroke="currentColor"
+                  strokeWidth="1"
+                  fill="none"
+                />
+              </svg>
+            ) : (
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+                <rect
+                  x="0.5"
+                  y="0.5"
+                  width="9"
+                  height="9"
+                  stroke="currentColor"
+                  strokeWidth="1"
+                  fill="none"
+                />
+              </svg>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => void windowFrame.close()}
+            title={t(locale, "window.close")}
+            aria-label={t(locale, "window.close")}
+            className="w-11 h-full flex items-center justify-center text-[var(--text-secondary)] hover:bg-[#e81123] hover:text-white transition-colors cursor-pointer"
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <path
+                d="M1 1l8 8M9 1l-8 8"
+                stroke="currentColor"
+                strokeWidth="1"
+                strokeLinecap="square"
+                fill="none"
+              />
+            </svg>
+          </button>
+        </div>
+      )}
     </header>
   );
 }

@@ -1,6 +1,6 @@
 # 参与贡献（Contributing）
 
-感谢你关注并参与 `seria` 的开发！`seria` 主要面向 **Windows 11** 与 **Linux**，采用 MITNC-1.0（`LicenseRef-MITNC-1.0`）许可协议。
+感谢你关注并参与 `seria` 的开发！`seria` 主要面向 **Windows 11** 与 **Linux**，采用 MITNC-1.1（`LicenseRef-MITNC-1.1`）许可协议。
 
 ## 仓库结构
 

@@ -1,6 +1,6 @@
 [package]
 name = "seria_core"
-version = "1.3.1"
+version = "1.3.2"
 description = "Headless serial/network telemetry core, protocols, analytics, MCAP recorder, and agent bridge for seria"
 authors = ["seria"]
 edition = "2021"

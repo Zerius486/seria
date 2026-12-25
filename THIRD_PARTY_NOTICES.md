@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-`seria` itself is distributed under [MITNC-1.0 (`LicenseRef-MITNC-1.0`)](LICENSE).
+`seria` itself is distributed under [MITNC-1.1 (`LicenseRef-MITNC-1.1`)](LICENSE).
 The third-party libraries and fonts listed below remain subject to their respective upstream licenses.
 
 ## Rust Dependencies (Direct & Notable Transitive)

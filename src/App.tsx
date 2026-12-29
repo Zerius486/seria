@@ -9,14 +9,16 @@ import { GridCanvas } from "./components/GridCanvas";
 import { StatusBar } from "./components/StatusBar";
 import { SettingsModal } from "./components/SettingsModal";
 import { CommandPalette } from "./components/CommandPalette";
+import { ExportModal } from "./components/ExportModal";
+import { ConfigPreviewModal } from "./components/ConfigPreviewModal";
 import { ToastHost } from "./components/ToastHost";
 import { WindowResizeHandles } from "./components/WindowResizeHandles";
 import { t } from "./lib/i18n";
-import { isTauriRuntime } from "./lib/ipc";
+import { getLaunchConfigPath, isTauriRuntime } from "./lib/ipc";
 import { applyShowcaseScene, getShowcaseScene } from "./lib/demoShowcase";
 import { useWindowFrame } from "./lib/useWindowFrame";
 import { useAppStore } from "./stores/useAppStore";
-import type { PendingAgentAction } from "./types/telemetry";
+import type { DataSegment, PendingAgentAction } from "./types/telemetry";
 
 export function App() {
   const locale = useAppStore((s) => s.locale);
@@ -45,6 +47,11 @@ export function App() {
   const openReplayPath = useAppStore((s) => s.openReplayPath);
   const openReplayCsvText = useAppStore((s) => s.openReplayCsvText);
   const importWorkspaceJson = useAppStore((s) => s.importWorkspaceJson);
+  const loadConfigFileWithPreview = useAppStore((s) => s.loadConfigFileWithPreview);
+  const openConfigPreview = useAppStore((s) => s.openConfigPreview);
+  const reloadLastConfig = useAppStore((s) => s.reloadLastConfig);
+  const replaceSegmentsFromBackend = useAppStore((s) => s.replaceSegmentsFromBackend);
+  const splitSegmentNow = useAppStore((s) => s.splitSegmentNow);
 
   const [dragActive, setDragActive] = useState(false);
   const windowFrame = useWindowFrame();
@@ -62,8 +69,14 @@ export function App() {
       if (scene) {
         return applyShowcaseScene(scene);
       }
+    } else {
+      void getLaunchConfigPath()
+        .then((p) => {
+          if (p) void loadConfigFileWithPreview(p);
+        })
+        .catch(() => {});
     }
-  }, [refreshPorts, initAgentBridge, syncBackendSessionState]);
+  }, [refreshPorts, initAgentBridge, syncBackendSessionState, loadConfigFileWithPreview]);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -89,6 +102,10 @@ export function App() {
       if (!(await register<PendingAgentAction>("agent-action-request", setPendingAgentAction))) return;
       if (!(await register<{ id: string; val: number }>("agent-slider-updated", (p) => applyAgentSliderVal(p.id, p.val)))) return;
       if (!(await register<{ level: string; message: string }>("agent-tx-log", (p) => pushLog(p.level, p.message)))) return;
+      if (!(await register<{ segments: DataSegment[] }>("segments-updated", (p) => replaceSegmentsFromBackend(p.segments ?? [])))) return;
+      if (!(await register<{ rawJson: string; path?: string | null }>("config-load-request", (p) => {
+        if (p.rawJson) importWorkspaceJson(p.rawJson, p.path ?? null);
+      }))) return;
       await register("agent-policy-locked", () => handleAgentPolicyLocked());
     };
     void setupListeners();
@@ -102,6 +119,8 @@ export function App() {
     applyAgentSliderVal,
     pushLog,
     handleAgentPolicyLocked,
+    replaceSegmentsFromBackend,
+    importWorkspaceJson,
   ]);
 
   // Tauri native drag-and-drop for .mcap / .csv replay
@@ -124,6 +143,8 @@ export function App() {
           const lower = first.toLowerCase();
           if (lower.endsWith(".mcap") || lower.endsWith(".csv")) {
             void openReplayPath(first);
+          } else if (lower.endsWith(".json")) {
+            void loadConfigFileWithPreview(first);
           }
         }
       })
@@ -137,7 +158,7 @@ export function App() {
       active = false;
       if (unlistenDrop) unlistenDrop();
     };
-  }, [openReplayPath]);
+  }, [openReplayPath, loadConfigFileWithPreview]);
 
   // HTML5 drag-and-drop fallback (browser preview / .csv / .seria.json)
   useEffect(() => {
@@ -167,7 +188,7 @@ export function App() {
       } else if (lower.endsWith(".json")) {
         const reader = new FileReader();
         reader.onload = () => {
-          importWorkspaceJson(String(reader.result ?? ""));
+          openConfigPreview(String(reader.result ?? ""), file.name);
         };
         reader.readAsText(file);
       }
@@ -180,7 +201,7 @@ export function App() {
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
     };
-  }, [openReplayCsvText, importWorkspaceJson]);
+  }, [openReplayCsvText, openConfigPreview]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -212,6 +233,23 @@ export function App() {
       if (e.code === "Space" && !paletteOpen && !inInput) {
         e.preventDefault();
         togglePause();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        void reloadLastConfig();
+        return;
+      }
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "s" &&
+        !paletteOpen &&
+        !inInput
+      ) {
+        e.preventDefault();
+        splitSegmentNow();
         return;
       }
       if (
@@ -249,6 +287,8 @@ export function App() {
     recording,
     toggleRecording,
     addMarker,
+    reloadLastConfig,
+    splitSegmentNow,
   ]);
 
   return (
@@ -333,6 +373,8 @@ export function App() {
       <StatusBar />
       <SettingsModal />
       <CommandPalette />
+      <ExportModal />
+      <ConfigPreviewModal />
       <ToastHost />
 
       {dragActive && (

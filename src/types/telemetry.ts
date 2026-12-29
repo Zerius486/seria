@@ -158,6 +158,7 @@ export type WidgetKind =
   | "scope"
   | "xy_plot"
   | "stat_gauge"
+  | "segments"
   | "metrics"
   | "fft"
   | "attitude"
@@ -222,7 +223,26 @@ export interface WidgetMeta {
   multiInstance?: boolean;
 }
 
-export type PresetId = "standard" | "scope" | "analysis" | "xy_gauge" | "blank";
+export type PresetId =
+  | "standard"
+  | "terminal_deck"
+  | "scope"
+  | "analysis"
+  | "xy_gauge"
+  | "blank";
+
+export type SegmentMode = "continuous" | "gated";
+
+export interface DataSegment {
+  id: number;
+  label: string;
+  startMs: number;
+  endMs: number | null;
+  excluded: boolean;
+  note: string;
+  source: string; // "manual" | "button" | "api" | "replay"
+  frameCount?: number;
+}
 
 export interface ReplayDataset {
   sourcePath: string;
@@ -233,6 +253,7 @@ export interface ReplayDataset {
   timestampsMs: number[];
   channels: number[][];
   markers: RecordMarker[];
+  segments?: DataSegment[];
   totalFrames: number;
   downsampled: boolean;
   durationMs: number;
@@ -272,6 +293,22 @@ export interface CustomSliderDef {
   sendOnRelease: boolean;
 }
 
+export type DebugButtonKind = "trigger" | "toggle" | "momentary" | "macro";
+export type DebugButtonColor =
+  | "default"
+  | "primary"
+  | "success"
+  | "warning"
+  | "danger";
+
+export interface MacroStepDef {
+  payload: string;
+  mode: "text" | "hex";
+  lineEnding?: "lf" | "crlf" | "none";
+  checksum?: ChecksumKind;
+  delayMs?: number;
+}
+
 export interface QuickCommandDef {
   id: string;
   name: string;
@@ -280,6 +317,103 @@ export interface QuickCommandDef {
   lineEnding: "lf" | "crlf" | "none";
   checksum: ChecksumKind;
   intervalMs: number;
+  // Optional upgraded Debug Deck fields
+  group?: string;
+  kind?: DebugButtonKind;
+  color?: DebugButtonColor;
+  hotkey?: string;
+  confirm?: boolean;
+  offPayload?: string;
+  releasePayload?: string;
+  steps?: MacroStepDef[];
+  autoSplitSegment?: string;
+}
+
+export interface ParameterPresetDef {
+  id: string;
+  name: string;
+  group?: string;
+  color?: DebugButtonColor;
+  hotkey?: string;
+  autoSplitSegment?: string;
+  values: Record<string, number>; // slider name or id -> target value
+}
+
+export type ExportFormat = "csv" | "mcap" | "npy";
+export type ExportScope = "all" | "split_dir" | "segment";
+
+export interface ExportRequest {
+  source: "buffer" | "recording";
+  mcapPath?: string;
+  format: ExportFormat;
+  scope: ExportScope;
+  outputPath: string;
+  channels?: number[];
+  segmentIds?: number[];
+  rangeStartMs?: number;
+  rangeEndMs?: number;
+  includeExcluded: boolean;
+  zeroBasedTime: boolean;
+  segments?: DataSegment[];
+  channelMeta?: ChannelMetaInfo[];
+}
+
+export interface ExportArtifact {
+  path: string;
+  segmentId?: number;
+  segmentLabel?: string;
+  frames: number;
+  startMs: number;
+  endMs: number;
+}
+
+export interface ExportResult {
+  format: ExportFormat;
+  scope: ExportScope;
+  outputPath: string;
+  manifestPath?: string;
+  totalFrames: number;
+  totalFiles: number;
+  artifacts: ExportArtifact[];
+}
+
+export interface LayoutIssue {
+  severity: "error" | "warning";
+  code: string;
+  message: string;
+  widgetId?: string;
+}
+
+export interface LayoutPreviewResult {
+  tabId: string;
+  tabTitle: string;
+  availableTabs: string[];
+  viewportWidth: number;
+  viewportHeight: number;
+  canvasWidthPx: number;
+  canvasHeightPx: number;
+  rowHeightPx: number;
+  totalRows: number;
+  contentHeightPx: number;
+  fitsSingleScreen: boolean;
+  overflowPx: number;
+  canvasFillPct: number;
+  widgets: {
+    id: string;
+    kind: string;
+    title: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    bboxPx: { x: number; y: number; width: number; height: number };
+    details: string[];
+    hasIssue: boolean;
+    overflowsFold: boolean;
+  }[];
+  issues: LayoutIssue[];
+  asciiGrid: string;
+  svg?: string;
 }
 
 export interface MetricSnapshot {

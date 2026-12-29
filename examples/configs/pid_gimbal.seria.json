@@ -1,0 +1,53 @@
+{
+  "$schema": "../../schemas/seria-config.schema.json",
+  "profileName": "云台 PID 调参",
+  "sourceKind": "udp",
+  "networkEndpoint": "127.0.0.1:9000",
+  "protocol": "just_float",
+  "channels": [
+    { "index": 0, "alias": "Ref", "unit": "deg" },
+    { "index": 1, "alias": "Angle", "unit": "deg" },
+    { "index": 2, "alias": "Err", "unit": "deg" },
+    { "index": 3, "alias": "Out", "unit": "Nm" }
+  ],
+  "debugButtons": [
+    {
+      "id": "g_step_p",
+      "name": "阶跃 +30°",
+      "group": "阶跃激励",
+      "kind": "trigger",
+      "color": "primary",
+      "hotkey": "alt+1",
+      "autoSplitSegment": "step_pos30",
+      "payload": "ref 30.0",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "intervalMs": 0
+    },
+    {
+      "id": "g_step_n",
+      "name": "阶跃 -30°",
+      "group": "阶跃激励",
+      "kind": "trigger",
+      "color": "warning",
+      "hotkey": "alt+2",
+      "autoSplitSegment": "step_neg30",
+      "payload": "ref -30.0",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "intervalMs": 0
+    }
+  ],
+  "widgets": {
+    "scope_1": { "id": "scope_1", "kind": "scope", "title": "角度跟踪", "scopeChannels": [0, 1, 2] },
+    "controls": { "id": "controls", "kind": "controls" },
+    "segments": { "id": "segments", "kind": "segments", "title": "数据分段" }
+  },
+  "layout": [
+    { "i": "scope_1", "x": 0, "y": 0, "w": 16, "h": 20 },
+    { "i": "controls", "x": 16, "y": 0, "w": 8, "h": 11 },
+    { "i": "segments", "x": 16, "y": 11, "w": 8, "h": 9 }
+  ]
+}

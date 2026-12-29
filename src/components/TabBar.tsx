@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, FolderOpen, Plus, X } from "lucide-react";
+import { Copy, Download, FileJson, FolderOpen, Plus, RefreshCw, X } from "lucide-react";
 import { t, type I18nKey } from "../lib/i18n";
 import { isTauriRuntime, pickOpenFilePath } from "../lib/ipc";
 import { useAppStore } from "../stores/useAppStore";
@@ -7,6 +7,7 @@ import type { PresetId } from "../types/telemetry";
 
 const PRESET_ITEMS: { id: PresetId; key: I18nKey }[] = [
   { id: "standard", key: "tabs.presetStandard" },
+  { id: "terminal_deck", key: "tabs.presetTerminalDeck" },
   { id: "scope", key: "tabs.presetScope" },
   { id: "analysis", key: "tabs.presetAnalysis" },
   { id: "xy_gauge", key: "tabs.presetXyGauge" },
@@ -24,12 +25,18 @@ export function TabBar() {
   const closeTab = useAppStore((s) => s.closeTab);
   const openReplayPath = useAppStore((s) => s.openReplayPath);
   const openReplayCsvText = useAppStore((s) => s.openReplayCsvText);
+  const loadConfigFileWithPreview = useAppStore((s) => s.loadConfigFileWithPreview);
+  const openConfigPreview = useAppStore((s) => s.openConfigPreview);
+  const reloadLastConfig = useAppStore((s) => s.reloadLastConfig);
+  const loadedConfigPath = useAppStore((s) => s.loadedConfigPath);
+  const openExportModal = useAppStore((s) => s.openExportModal);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cfgInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!newMenuOpen) return;
@@ -168,6 +175,59 @@ export function TabBar() {
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
+        {loadedConfigPath && isTauriRuntime() && (
+          <button
+            type="button"
+            onClick={() => void reloadLastConfig()}
+            title={`${t(locale, "tabs.reloadConfig")} (Ctrl+Shift+L): ${loadedConfigPath}`}
+            className="h-[22px] inline-flex items-center gap-1 px-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span className="hidden md:inline">{t(locale, "tabs.reloadConfig")}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            if (isTauriRuntime()) {
+              void pickOpenFilePath([
+                { name: "seria Config", extensions: ["json"] },
+              ]).then((p) => {
+                if (p) void loadConfigFileWithPreview(p);
+              });
+            } else {
+              cfgInputRef.current?.click();
+            }
+          }}
+          title="加载 .seria.json 配置文件并预览排布"
+          className="h-[22px] inline-flex items-center gap-1 px-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+        >
+          <FileJson className="w-3 h-3" />
+          <span className="hidden sm:inline">{t(locale, "tabs.loadConfig")}</span>
+        </button>
+        <input
+          ref={cfgInputRef}
+          type="file"
+          accept=".json,.seria.json"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => openConfigPreview(String(reader.result ?? ""), file.name);
+            reader.readAsText(file);
+            e.target.value = "";
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => openExportModal(null)}
+          title="高速导出 CSV / MCAP / NumPy .npy 包"
+          className="h-[22px] inline-flex items-center gap-1 px-2 rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-card)] hover:border-[var(--border-strong)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer transition"
+        >
+          <Download className="w-3 h-3" />
+          <span className="hidden sm:inline">{t(locale, "tabs.exportData")}</span>
+        </button>
         <button
           type="button"
           onClick={() => void handleOpenReplay()}

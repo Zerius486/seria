@@ -1,5 +1,6 @@
 use crate::analytics::derived::MAX_RAW_CHANNELS;
 use crate::error::AppError;
+pub mod export;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use mcap::records::{MessageHeader, Metadata};
 use mcap::{Compression, MessageStream, WriteOptions, Writer};
@@ -88,6 +89,28 @@ pub struct RecordingStatus {
 
 pub const DEFAULT_REPLAY_MAX_FRAMES: usize = 262_144;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataSegmentMeta {
+    pub id: u64,
+    pub label: String,
+    pub start_ms: f64,
+    #[serde(default)]
+    pub end_ms: Option<f64>,
+    #[serde(default)]
+    pub excluded: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_segment_source")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<u64>,
+}
+
+fn default_segment_source() -> String {
+    "manual".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayDataset {
@@ -99,6 +122,8 @@ pub struct ReplayDataset {
     pub timestamps_ms: Vec<f64>,
     pub channels: Vec<Vec<f32>>,
     pub markers: Vec<RecordMarker>,
+    #[serde(default)]
+    pub segments: Vec<DataSegmentMeta>,
     pub total_frames: usize,
     pub downsampled: bool,
     pub duration_ms: f64,
@@ -127,6 +152,8 @@ pub struct SessionManifest {
     pub channels: Vec<ChannelMetaInfo>,
     pub quality: CaptureQuality,
     pub markers: Vec<RecordMarker>,
+    #[serde(default)]
+    pub segments: Vec<DataSegmentMeta>,
     pub summary: ManifestSummary,
 }
 
@@ -198,6 +225,7 @@ enum RecordMsg {
         level: String,
         message: String,
     },
+    SegmentSnapshot(Vec<DataSegmentMeta>),
     Stop {
         decoder_dropped: u64,
     },
@@ -402,6 +430,7 @@ impl RecorderManager {
                 gap_segments: Vec::new(),
             },
             markers: Vec::new(),
+            segments: Vec::new(),
             summary: ManifestSummary {
                 frames: 0,
                 duration_ms: 0.0,
@@ -509,6 +538,27 @@ impl RecorderManager {
             label: clean_label,
             note,
         })
+    }
+
+    pub fn sync_segments(&self, segments: Vec<DataSegmentMeta>) -> Result<(), AppError> {
+        let guard = self
+            .active
+            .lock()
+            .map_err(|_| AppError::Message("Recorder lock poisoned".into()))?;
+        if let Some(rec) = guard.as_ref() {
+            let _ = rec.tx.try_send(RecordMsg::SegmentSnapshot(segments));
+        }
+        Ok(())
+    }
+
+    pub fn current_rel_t_ms(&self) -> Option<f64> {
+        let guard = self.active.lock().ok()?;
+        let rec = guard.as_ref()?;
+        if rec.has_frames.load(Ordering::Acquire) {
+            Some(rec.last_rel_t_us.load(Ordering::Acquire) as f64 / 1000.0)
+        } else {
+            Some(rec.started_at.elapsed().as_secs_f64() * 1000.0)
+        }
     }
 
     pub fn status(&self) -> Result<RecordingStatus, AppError> {
@@ -721,13 +771,23 @@ fn run_recorder_worker(
         .add_channel(log_schema_id, "/seria/logs", "json", &BTreeMap::new())
         .map_err(|e| AppError::Message(format!("添加 Log 通道失败: {e}")))?;
 
+    let seg_schema_json = r#"{"type":"object","properties":{"segments":{"type":"array"}},"required":["segments"]}"#;
+    let seg_schema_id = writer
+        .add_schema("seria.SegmentEvent", "jsonschema", seg_schema_json.as_bytes())
+        .map_err(|e| AppError::Message(format!("写入 Segment schema 失败: {e}")))?;
+    let seg_ch_id = writer
+        .add_channel(seg_schema_id, "/seria/segments", "json", &BTreeMap::new())
+        .map_err(|e| AppError::Message(format!("添加 Segment 通道失败: {e}")))?;
+
     let alias_keys: Vec<Option<String>> = build_unique_alias_keys(&config.channels);
 
     let mut tracker = CaptureQualityTracker::new(config.nominal_rate_hz);
     let mut markers_list: Vec<RecordMarker> = Vec::new();
+    let mut segments_list: Vec<DataSegmentMeta> = Vec::new();
     let mut marker_seq = 0u32;
     let mut tx_seq = 0u32;
     let mut log_seq = 0u32;
+    let mut seg_seq = 0u32;
     let mut first_frame_t_ms: Option<f64> = None;
     let mut last_rel_t_ms = 0.0f64;
     let mut last_ns = session_start_unix_ns;
@@ -869,6 +929,30 @@ fn run_recorder_worker(
                     let _ = writer.write_to_known_channel(&header, payload.as_bytes());
                 }
             }
+            RecordMsg::SegmentSnapshot(segs) => {
+                let ev_t_ms = if first_frame_t_ms.is_some() {
+                    last_rel_t_ms
+                } else {
+                    0.0
+                };
+                segments_list = segs;
+                if let Ok(payload) =
+                    serde_json::to_string(&serde_json::json!({ "t_ms": ev_t_ms, "segments": segments_list }))
+                {
+                    let log_ns = session_start_unix_ns
+                        .saturating_add((ev_t_ms * 1_000_000.0).round() as u64)
+                        .max(last_ns);
+                    last_ns = log_ns;
+                    seg_seq += 1;
+                    let header = MessageHeader {
+                        channel_id: seg_ch_id,
+                        sequence: seg_seq,
+                        log_time: log_ns,
+                        publish_time: log_ns,
+                    };
+                    let _ = writer.write_to_known_channel(&header, payload.as_bytes());
+                }
+            }
             RecordMsg::Stop {
                 decoder_dropped: dd,
             } => {
@@ -898,6 +982,7 @@ fn run_recorder_worker(
         channels: config.channels,
         quality: quality.clone(),
         markers: markers_list.clone(),
+        segments: segments_list.clone(),
         summary: ManifestSummary {
             frames: quality.total_frames,
             duration_ms,
@@ -922,6 +1007,10 @@ fn run_recorder_worker(
     md_fields.insert(
         "markers".to_string(),
         serde_json::to_string(&manifest.markers).unwrap_or_default(),
+    );
+    md_fields.insert(
+        "segments".to_string(),
+        serde_json::to_string(&manifest.segments).unwrap_or_default(),
     );
 
     writer
@@ -1219,13 +1308,19 @@ fn downsample_indices(total: usize, cap: usize) -> (Vec<usize>, bool) {
 
 fn load_replay_mcap(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppError> {
     let bytes = fs::read(file_path)?;
-    let meta_channels: Vec<ChannelMetaInfo> = file_path
+    let meta_manifest: Option<SessionManifest> = file_path
         .parent()
         .map(|p| p.join("meta.json"))
         .filter(|p| p.exists())
         .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|raw| serde_json::from_str::<SessionManifest>(&raw).ok())
-        .map(|m| m.channels)
+        .and_then(|raw| serde_json::from_str::<SessionManifest>(&raw).ok());
+    let meta_channels: Vec<ChannelMetaInfo> = meta_manifest
+        .as_ref()
+        .map(|m| m.channels.clone())
+        .unwrap_or_default();
+    let mut segments: Vec<DataSegmentMeta> = meta_manifest
+        .as_ref()
+        .map(|m| m.segments.clone())
         .unwrap_or_default();
 
     let stream = MessageStream::new(&bytes)
@@ -1233,6 +1328,7 @@ fn load_replay_mcap(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppEr
 
     let mut raw_rows: Vec<(f64, Vec<f32>)> = Vec::new();
     let mut markers: Vec<RecordMarker> = Vec::new();
+    let mut topic_segments: Vec<DataSegmentMeta> = Vec::new();
     let mut max_ch = 0usize;
 
     for msg_res in stream {
@@ -1258,6 +1354,15 @@ fn load_replay_mcap(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppEr
             "/seria/markers" => {
                 if let Ok(m) = serde_json::from_slice::<RecordMarker>(&msg.data) {
                     markers.push(m);
+                }
+            }
+            "/seria/segments" => {
+                if let Ok(val) = serde_json::from_slice::<Value>(&msg.data) {
+                    if let Some(segs_val) = val.get("segments") {
+                        if let Ok(parsed) = serde_json::from_value::<Vec<DataSegmentMeta>>(segs_val.clone()) {
+                            topic_segments = parsed;
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1301,6 +1406,10 @@ fn load_replay_mcap(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppEr
         channel_units.push(unit);
     }
 
+    if segments.is_empty() && !topic_segments.is_empty() {
+        segments = topic_segments;
+    }
+
     Ok(ReplayDataset {
         source_path: file_path.to_string_lossy().into_owned(),
         format: "mcap".into(),
@@ -1310,6 +1419,7 @@ fn load_replay_mcap(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppEr
         timestamps_ms,
         channels,
         markers,
+        segments,
         total_frames,
         downsampled,
         duration_ms,
@@ -1488,6 +1598,7 @@ fn load_replay_csv(file_path: &Path, cap: usize) -> Result<ReplayDataset, AppErr
         timestamps_ms,
         channels,
         markers: Vec::new(),
+        segments: Vec::new(),
         total_frames,
         downsampled,
         duration_ms,
@@ -1840,17 +1951,31 @@ mod tests {
         tap.push_frame(0.0, 0, vec![1.2345678, -0.9876543]);
         tap.push_tx("slider", "text", "Kp=2.5", b"Kp=2.5\n");
         tap.push_log("INFO", "controller armed");
+        mgr.sync_segments(vec![DataSegmentMeta {
+            id: 1,
+            label: "step_a".into(),
+            start_ms: 0.0,
+            end_ms: None,
+            excluded: false,
+            note: "demo".into(),
+            source: "manual".into(),
+            frame_count: None,
+        }])
+        .unwrap();
         thread::sleep(std::time::Duration::from_millis(30));
 
         let summary = mgr.stop().unwrap();
         let final_meta: SessionManifest =
             serde_json::from_str(&fs::read_to_string(&summary.meta_path).unwrap()).unwrap();
         assert_eq!(final_meta.status, "completed");
+        assert_eq!(final_meta.segments.len(), 1);
+        assert_eq!(final_meta.segments[0].label, "step_a");
 
         let bytes = fs::read(&summary.mcap_path).unwrap();
         let mut saw_unicode_key = false;
         let mut saw_tx = false;
         let mut saw_log = false;
+        let mut saw_seg = false;
         for msg in MessageStream::new(&bytes).unwrap() {
             let m = msg.unwrap();
             match m.channel.topic.as_str() {
@@ -1862,12 +1987,18 @@ mod tests {
                 }
                 "/seria/tx" => saw_tx = true,
                 "/seria/logs" => saw_log = true,
+                "/seria/segments" => saw_seg = true,
                 _ => {}
             }
         }
         assert!(saw_unicode_key, "Unicode channel alias must be preserved in MCAP JSON");
         assert!(saw_tx, "expected /seria/tx event in MCAP");
         assert!(saw_log, "expected /seria/logs event in MCAP");
+        assert!(saw_seg, "expected /seria/segments event in MCAP");
+
+        let replay = load_replay_file(&summary.mcap_path, None).unwrap();
+        assert_eq!(replay.segments.len(), 1);
+        assert_eq!(replay.segments[0].label, "step_a");
 
         let csv_out = tmp.join("lossless.csv");
         export_mcap_to_csv(&summary.mcap_path, Some(&csv_out)).unwrap();

@@ -19,6 +19,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Scissors,
   Settings,
   SlidersHorizontal,
   Sun,
@@ -128,6 +129,8 @@ function WidgetKindIcon({ kind }: { kind: WidgetKind }) {
       return <Compass className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
     case "stat_gauge":
       return <LayoutDashboard className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
+    case "segments":
+      return <Scissors className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
     case "metrics":
       return <Gauge className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
     case "fft":

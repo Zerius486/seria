@@ -5,7 +5,10 @@ import type {
   AgentBridgeStatus,
   ChecksumKind,
   ConnectConfig,
+  DataSegment,
   DerivedChannelDef,
+  ExportRequest,
+  ExportResult,
   PeriodicTxSpec,
   PortInfo,
   RecordMarker,
@@ -281,4 +284,38 @@ export async function configureUdpMirror(
 
 export async function getUdpMirrorStatus(): Promise<UdpMirrorStatus> {
   return invoke<UdpMirrorStatus>("get_udp_mirror_status");
+}
+
+export async function pickOpenDirectoryPath(): Promise<string | null> {
+  const picked = await dialogOpen({
+    directory: true,
+    multiple: false,
+  });
+  return typeof picked === "string" ? picked : null;
+}
+
+export async function syncSegments(segments: DataSegment[]): Promise<void> {
+  await invoke("sync_segments", { segments });
+}
+
+export async function splitRecordSegment(
+  label?: string,
+  note?: string,
+  source?: string
+): Promise<{ segment: DataSegment; segments: DataSegment[]; startSeq: number }> {
+  return invoke("split_record_segment", { label, note, source });
+}
+
+export async function exportDataPackage(
+  request: ExportRequest
+): Promise<ExportResult> {
+  return invoke<ExportResult>("export_data_package", { request });
+}
+
+export async function readTextFile(path: string): Promise<string> {
+  return invoke<string>("read_text_file", { path });
+}
+
+export async function getLaunchConfigPath(): Promise<string | null> {
+  return invoke<string | null>("get_launch_config_path");
 }

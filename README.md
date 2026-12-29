@@ -6,7 +6,7 @@
 
 ## 界面预览（Light Theme）
 
-![seria 主工作台：双示波器、多标签页、实时控制指标、ANSI 终端与后台无损录制](docs/screenshots/workbench-light.png)
+![seria 主工作台：单屏 20 行自适应布局、示波器分段虚线、分组按键调试台与独立数据分段控件](docs/screenshots/workbench-light.png)
 
 | XY 相平面与数值仪表盘（FOC 矢量电流与 16-bit 状态灯） | 频谱分析与 3D 姿态（`UDP` 监听） | 滑块调参与二进制指令（`COM4`） |
 | --- | --- | --- |
@@ -22,7 +22,10 @@
   - `Custom Struct`：自定义帧头 + `u8/i8/u16/i16/u32/i32/f32`（LE/BE）+ 缩放系数 + `SUM8/XOR8/CRC8/CRC16-Modbus/CRC16-CCITT/CRC32`
   - `RawData`：纯文本 / HEX 终端模式（不做波形解析）
 - **72 通道与自动命名**：支持最多 **64 路原始通道 + 8 路虚拟派生通道**（`A-B`、`d/dt`、三轴模长）懒分配；支持从 `Custom Struct`、`FireWater` 表头及 `Regex KV` 捕获组自动更新通道名称与可选物理单位。
-- **多标签工作区与 24 列自由画布**：支持多工作区标签页（`TabBar`）与多实例控件（多示波器、多 XY 相平面、多数值仪表盘），提供实时指标、FFT 频谱、3D 姿态、指令与滑块发送台、Text/ANSI/HEX 终端；支持深浅色主题、中英双语（`zh-CN` / `en-US`）与 `.seria.json` 安全导入导出。
+- **多标签工作区与 24×20 单屏自适应画布**：默认主工作台采用无滚动单屏三区布局（示波器 + 按键/滑块调试台 + 独立数据分段控件），在 `<= 20` 行时自动按视口高度缩放行高；支持多工作区标签页（`TabBar`）与多实例控件（多示波器、多 XY 相平面、多数值仪表盘、数据分段、实时指标、FFT 频谱、3D 姿态、终端），深浅色主题与中英双语（`zh-CN` / `en-US`）。
+- **独立数据分段控件（`SegmentWidget`）**：支持「连续切分（`S`）」与「门控起止」双模式、在 `A/B` 游标区间一键存为片段、画布垂直虚线与段名叠加、点击聚焦、屏蔽空跑段（`Exclude`）、合并边界与 `/seria/segments` MCAP 持久化及回放还原。
+- **JSON 驱动配置、按键化调试台与排布预览**：支持手写精简 `.seria.json`（见 [docs/CONFIG_SCHEMA.md](docs/CONFIG_SCHEMA.md) 与 [schemas/seria-config.schema.json](schemas/seria-config.schema.json)）、拖拽预览、一键重载（`Ctrl+Shift+L`）及 `seria --config <path>`；调试台支持分组网格按键、`trigger`/`toggle`/`momentary`/`macro`、快捷键（`Alt+1..9`）、危险二次确认、参数预设与 `autoSplitSegment` 自动分段激励。附无头 CLI `seria_preview` 与离线 MCP 工具 `seria_preview_config_layout`，为人类与 Agent 提供 ASCII/SVG 排布诊断与防溢出反馈。
+- **Rust 原生高速多格式导出**：内置统一导出弹窗与 `seria_export_data` API，支持 **无损 `.csv`**、**标准 `.mcap`** 与 **NumPy `.npy` v1.0 目录包**（`timestamps.npy` + `channels.npy` + `segment_ids.npy` + `meta.json`），支持单文件含分段列、按分段拆目录（跳过屏蔽段、可选每段 `0.0s` 归零）与单段导出。
 - **125 Hz 高刷示波器与专业控件**：
   - **示波器**：262,144 点环形缓冲 + 保序 Min-Max 包络抽样、滚轮 X 轴缩放（`0.05s–240s`）、左键拖拽历史回溯与局部冻结、`Shift+滚轮` Y 轴缩放、叠加 / 分栏（Stacked Lanes）、`Y1/Y2` 双轴、边沿触发、多通道 `A/B` 双游标（`Δt / Hz / Δy / RMS / Vpp`）与 `Alt+点击` 独奏。
   - **XY 相平面**：实时轨迹余辉渐变、1:1 等比锁定、量程锁定与极坐标读数（适合 FOC $I_\alpha\text{-}I_\beta$、LiDAR 与双自由度轨迹）。
@@ -66,6 +69,8 @@ while True:
 ## 常用快捷键
 
 - `Ctrl+K` / `Cmd+K`：打开全局命令面板
+- `S`：立即切分并开启新数据分段（连续切分模式）
+- `Ctrl+Shift+L`：一键重载上次加载的 `.seria.json` 配置
 - `Ctrl+R` / `Cmd+R`：开始 / 停止后台无损录制（`.mcap`）
 - `M`：录制过程中添加现场事件标记（Marker Tag）
 - `Space`：暂停 / 恢复示波器与数据流刷新

@@ -5,7 +5,7 @@ use crate::protocol::tx_template::render_template_preview;
 use crate::recorder::{
     build_telemetry_schema, build_unique_alias_keys, encode_frame_json, escape_csv,
     new_zstd_mcap_writer, resolve_sessions_base_dir, utc_now_parts, ChannelMetaInfo,
-    RecordingStatus,
+    DataSegmentMeta, RecordingStatus,
 };
 use crate::UiEventEmitter;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
@@ -435,6 +435,8 @@ pub struct AgentSharedState {
     stream_hub: Arc<StreamHub>,
     raw_rx: Mutex<VecDeque<u8>>,
     logs: Mutex<VecDeque<AgentLogEntry>>,
+    segments: Mutex<Vec<DataSegmentMeta>>,
+    next_segment_id: AtomicU64,
     gate: Mutex<SafetyGate>,
     action_seq: AtomicU64,
     dump_seq: AtomicU64,
@@ -448,6 +450,8 @@ impl Default for AgentSharedState {
             stream_hub: Arc::new(StreamHub::default()),
             raw_rx: Mutex::new(VecDeque::with_capacity(BACKEND_RAW_HEX_CAP)),
             logs: Mutex::new(VecDeque::with_capacity(BACKEND_LOG_CAP)),
+            segments: Mutex::new(Vec::new()),
+            next_segment_id: AtomicU64::new(1),
             gate: Mutex::new(SafetyGate::default()),
             action_seq: AtomicU64::new(1),
             dump_seq: AtomicU64::new(1),
@@ -497,6 +501,7 @@ impl AgentSharedState {
         if let Ok(mut raw) = self.raw_rx.lock() {
             raw.clear();
         }
+        self.clear_segments();
     }
 
     pub fn on_disconnect(&self) {
@@ -1474,5 +1479,189 @@ impl AgentSharedState {
 
     pub fn is_estop_locked(&self) -> bool {
         self.gate.lock().map(|g| g.estop_locked).unwrap_or(false)
+    }
+
+    pub fn latest_timestamp_and_seq(&self) -> (f64, u64) {
+        match self.ring.read() {
+            Ok(r) if r.count > 0 => {
+                let latest_slot = (r.head + BACKEND_RING_CAP - 1) % BACKEND_RING_CAP;
+                (r.timestamps[latest_slot], r.total_seq)
+            }
+            Ok(r) => (0.0, r.total_seq),
+            Err(_) => (0.0, 0),
+        }
+    }
+
+    pub fn list_segments(&self) -> Vec<DataSegmentMeta> {
+        self.segments.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn clear_segments(&self) {
+        if let Ok(mut segs) = self.segments.lock() {
+            segs.clear();
+        }
+        self.next_segment_id.store(1, Ordering::Relaxed);
+    }
+
+    pub fn replace_segments(&self, segments: Vec<DataSegmentMeta>) {
+        let max_id = segments.iter().map(|s| s.id).max().unwrap_or(0);
+        if let Ok(mut g) = self.segments.lock() {
+            *g = segments;
+        }
+        if max_id >= self.next_segment_id.load(Ordering::Relaxed) {
+            self.next_segment_id.store(max_id + 1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn split_segment(
+        &self,
+        label: Option<String>,
+        note: Option<String>,
+        source: &str,
+        at_ms: Option<f64>,
+        emitter: Option<&dyn UiEventEmitter>,
+    ) -> (DataSegmentMeta, Vec<DataSegmentMeta>, u64) {
+        let (latest_t_ms, seq) = self.latest_timestamp_and_seq();
+        let split_t = at_ms.filter(|v| v.is_finite()).unwrap_or(latest_t_ms);
+        let id = self.next_segment_id.fetch_add(1, Ordering::Relaxed);
+        let clean_label = label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Seg {id}"));
+        let new_seg = DataSegmentMeta {
+            id,
+            label: clean_label,
+            start_ms: split_t,
+            end_ms: None,
+            excluded: false,
+            note: note.unwrap_or_default(),
+            source: source.to_string(),
+            frame_count: None,
+        };
+        let all = match self.segments.lock() {
+            Ok(mut g) => {
+                if let Some(last) = g.iter_mut().rev().find(|s| s.end_ms.is_none()) {
+                    last.end_ms = Some(split_t.max(last.start_ms));
+                }
+                g.push(new_seg.clone());
+                g.clone()
+            }
+            Err(_) => vec![new_seg.clone()],
+        };
+        if let Some(em) = emitter {
+            em.emit_event(
+                "segments-updated",
+                serde_json::json!({ "segments": all, "activeId": new_seg.id }),
+            );
+        }
+        (new_seg, all, seq)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_segment(
+        &self,
+        id: u64,
+        label: Option<String>,
+        note: Option<String>,
+        excluded: Option<bool>,
+        start_ms: Option<f64>,
+        end_ms: Option<Option<f64>>,
+        emitter: Option<&dyn UiEventEmitter>,
+    ) -> Result<(DataSegmentMeta, Vec<DataSegmentMeta>), AppError> {
+        let (updated, all) = {
+            let mut g = self
+                .segments
+                .lock()
+                .map_err(|_| AppError::Message("Segment lock poisoned".into()))?;
+            let seg = g
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or_else(|| AppError::Message(format!("找不到分段 #{id}")))?;
+            if let Some(l) = label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                seg.label = l;
+            }
+            if let Some(n) = note {
+                seg.note = n;
+            }
+            if let Some(ex) = excluded {
+                seg.excluded = ex;
+            }
+            if let Some(st) = start_ms.filter(|v| v.is_finite()) {
+                seg.start_ms = st;
+            }
+            if let Some(en) = end_ms {
+                seg.end_ms = en.filter(|v| v.is_finite());
+            }
+            let out = seg.clone();
+            (out, g.clone())
+        };
+        if let Some(em) = emitter {
+            em.emit_event("segments-updated", serde_json::json!({ "segments": all }));
+        }
+        Ok((updated, all))
+    }
+
+    pub fn snapshot_for_export(
+        &self,
+        channels_opt: Option<&[usize]>,
+    ) -> (Vec<f64>, Vec<Vec<f32>>, Vec<ChannelMetaInfo>, f32) {
+        let ring = match self.ring.read() {
+            Ok(r) => r,
+            Err(_) => return (Vec::new(), Vec::new(), Vec::new(), 0.0),
+        };
+        if ring.count == 0 {
+            return (Vec::new(), Vec::new(), Vec::new(), ring.frame_rate_hz);
+        }
+        let detected = ring.detected_channels.clamp(1, BACKEND_MAX_CHANNELS);
+        let selected: Vec<usize> = match channels_opt {
+            Some(list) if !list.is_empty() => list
+                .iter()
+                .copied()
+                .filter(|&c| c < BACKEND_MAX_CHANNELS)
+                .collect(),
+            _ => (0..detected).collect(),
+        };
+        let oldest = (ring.head + BACKEND_RING_CAP - ring.count) % BACKEND_RING_CAP;
+        let mut ts = Vec::with_capacity(ring.count);
+        let mut cols: Vec<Vec<f32>> = selected
+            .iter()
+            .map(|_| Vec::with_capacity(ring.count))
+            .collect();
+        for logical in 0..ring.count {
+            let slot = (oldest + logical) % BACKEND_RING_CAP;
+            ts.push(ring.timestamps[slot]);
+            for (ci, &ch_idx) in selected.iter().enumerate() {
+                let v = ring
+                    .channels
+                    .get(ch_idx)
+                    .and_then(|arr| arr.get(slot))
+                    .copied()
+                    .unwrap_or(0.0);
+                cols[ci].push(if v.is_finite() { v } else { 0.0 });
+            }
+        }
+        let meta_all = self.channel_meta_infos(BACKEND_MAX_CHANNELS);
+        let ch_meta: Vec<ChannelMetaInfo> = selected
+            .iter()
+            .map(|&ch_idx| {
+                meta_all
+                    .iter()
+                    .find(|m| m.index == ch_idx)
+                    .cloned()
+                    .unwrap_or(ChannelMetaInfo {
+                        index: ch_idx,
+                        alias: String::new(),
+                        unit: String::new(),
+                    })
+            })
+            .collect();
+        let rate = if ring.frame_rate_hz > 0.0 {
+            ring.frame_rate_hz
+        } else {
+            ring.connection.sample_rate_hz
+        };
+        (ts, cols, ch_meta, rate)
     }
 }

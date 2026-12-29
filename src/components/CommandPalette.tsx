@@ -27,6 +27,9 @@ export function CommandPalette() {
   const applyPreset = useAppStore((s) => s.applyPreset);
   const addTab = useAppStore((s) => s.addTab);
   const openReplayPath = useAppStore((s) => s.openReplayPath);
+  const openExportModal = useAppStore((s) => s.openExportModal);
+  const splitSegmentNow = useAppStore((s) => s.splitSegmentNow);
+  const reloadLastConfig = useAppStore((s) => s.reloadLastConfig);
   const layout = useAppStore((s) => s.layout);
   const widgets = useAppStore((s) => s.widgets);
   const addWidgetInstance = useAppStore((s) => s.addWidgetInstance);
@@ -70,6 +73,24 @@ export function CommandPalette() {
           : "连接 / 监听当前数据源",
         hint: "Connection",
         run: () => void (connected ? disconnect() : connect()),
+      },
+      {
+        id: "split-seg",
+        label: en ? "Split Data Segment Now" : "立即切分新数据段",
+        hint: "S",
+        run: () => splitSegmentNow(),
+      },
+      {
+        id: "open-export",
+        label: en ? "Export Data Package (CSV / MCAP / NumPy .npy)" : "高速导出数据（CSV / MCAP / NumPy .npy）",
+        hint: "Export",
+        run: () => openExportModal(null),
+      },
+      {
+        id: "reload-cfg",
+        label: en ? "Reload Last JSON Config" : "重载上次加载的 JSON 配置",
+        hint: "Ctrl+Shift+L",
+        run: () => void reloadLastConfig(),
       },
       {
         id: "new-tab",

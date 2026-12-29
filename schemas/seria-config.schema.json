@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://seria.dev/schemas/seria-config.schema.json",
+  "title": "seria Project & Workspace Configuration",
+  "description": "Supports both concise hand-authored project configs (partial overlay) and full workspace snapshots.",
+  "type": "object",
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "string" },
+    "profileName": { "type": "string", "description": "Human-readable name for this project profile" },
+    "locale": { "type": "string", "enum": ["zh-CN", "en-US"] },
+    "theme": { "type": "string", "enum": ["light", "dark"] },
+    "sourceKind": { "type": "string", "enum": ["mock", "udp", "tcp_server", "tcp_client", "serial"] },
+    "protocol": { "type": "string", "enum": ["just_float", "fire_water", "regex_kv", "custom_struct", "raw_data"] },
+    "networkEndpoint": { "type": "string" },
+    "baudRate": { "type": "integer", "minimum": 300 },
+    "dataBits": { "type": "integer", "enum": [7, 8] },
+    "parity": { "type": "string", "enum": ["none", "even", "odd"] },
+    "stopBits": { "type": "integer", "enum": [1, 2] },
+    "flowControl": { "type": "string", "enum": ["none", "hardware", "software"] },
+    "channels": {
+      "type": "array",
+      "description": "Shorthand channel metadata list merged into channelAliases/channelUnits",
+      "items": {
+        "type": "object",
+        "required": ["index"],
+        "properties": {
+          "index": { "type": "integer", "minimum": 0, "maximum": 63 },
+          "alias": { "type": "string" },
+          "unit": { "type": "string" }
+        }
+      }
+    },
+    "debugButtons": {
+      "type": "array",
+      "description": "Grouped buttonized Debug Deck items (unified with quickCommands)",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "payload", "mode", "lineEnding", "checksum", "intervalMs"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "group": { "type": "string" },
+          "kind": { "type": "string", "enum": ["trigger", "toggle", "momentary", "macro"] },
+          "color": { "type": "string", "enum": ["default", "primary", "success", "warning", "danger"] },
+          "hotkey": { "type": "string", "description": "e.g. alt+1, f2" },
+          "confirm": { "type": "boolean" },
+          "payload": { "type": "string" },
+          "offPayload": { "type": "string" },
+          "releasePayload": { "type": "string" },
+          "mode": { "type": "string", "enum": ["text", "hex"] },
+          "lineEnding": { "type": "string", "enum": ["lf", "crlf", "none"] },
+          "checksum": { "type": "string", "enum": ["none", "sum8", "xor8", "crc8", "crc16_modbus", "crc16_ccitt", "crc32"] },
+          "intervalMs": { "type": "integer", "minimum": 0 },
+          "autoSplitSegment": { "type": "string", "description": "Automatically split a named data segment before sending" },
+          "steps": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["payload", "mode"],
+              "properties": {
+                "payload": { "type": "string" },
+                "mode": { "type": "string", "enum": ["text", "hex"] },
+                "lineEnding": { "type": "string", "enum": ["lf", "crlf", "none"] },
+                "checksum": { "type": "string" },
+                "delayMs": { "type": "integer", "minimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "customSliders": { "type": "array" },
+    "parameterPresets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "values"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "color": { "type": "string", "enum": ["default", "primary", "success", "warning", "danger"] },
+          "autoSplitSegment": { "type": "string" },
+          "values": {
+            "type": "object",
+            "additionalProperties": { "type": "number" }
+          }
+        }
+      }
+    },
+    "layout": {
+      "type": "array",
+      "description": "24-column × 20-row single-screen grid layout items",
+      "items": {
+        "type": "object",
+        "required": ["i", "x", "y", "w", "h"],
+        "properties": {
+          "i": { "type": "string" },
+          "x": { "type": "integer", "minimum": 0, "maximum": 23 },
+          "y": { "type": "integer", "minimum": 0 },
+          "w": { "type": "integer", "minimum": 1, "maximum": 24 },
+          "h": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "tabs": { "type": "array" },
+    "widgets": { "type": "object" }
+  }
+}

@@ -24,7 +24,7 @@ import {
 } from "../../lib/telemetryBus";
 import { CANVAS_SANS_FONT, useDevicePixelRatio } from "../../lib/useDevicePixelRatio";
 import { useAppStore } from "../../stores/useAppStore";
-import type { ScopeWidgetId } from "../../types/telemetry";
+import type { DataSegment, ScopeWidgetId } from "../../types/telemetry";
 
 interface WaveformWidgetProps {
   scopeId: ScopeWidgetId;
@@ -78,6 +78,73 @@ function drawSampleDots(u: uPlot, showSeriesIndices: number[]) {
       ctx.beginPath();
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
       ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
+function drawSegments(
+  u: uPlot,
+  anchorSec: number,
+  segments: DataSegment[],
+  isDark: boolean
+) {
+  if (!segments.length) return;
+  const ctx = u.ctx;
+  const { left, top, width, height } = u.bbox;
+  const dpr = window.devicePixelRatio || 1;
+  const accent = isDark ? "rgba(59, 130, 246, 0.72)" : "rgba(37, 99, 235, 0.72)";
+  const excludedFill = isDark ? "rgba(113, 113, 122, 0.14)" : "rgba(161, 161, 170, 0.18)";
+  const pillBg = isDark ? "rgba(24, 24, 27, 0.9)" : "rgba(255, 255, 255, 0.92)";
+  const pillText = isDark ? "#e4e4e7" : "#18181b";
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left, top, width, height);
+  ctx.clip();
+
+  for (const seg of segments) {
+    const startRel = seg.startMs / 1000 - anchorSec;
+    const xStart = u.valToPos(startRel, "x", true);
+    const xEnd =
+      seg.endMs !== null
+        ? u.valToPos(seg.endMs / 1000 - anchorSec, "x", true)
+        : left + width;
+
+    if (seg.excluded && Number.isFinite(xStart) && Number.isFinite(xEnd)) {
+      const rx = Math.max(left, xStart);
+      const rw = Math.min(left + width, xEnd) - rx;
+      if (rw > 1) {
+        ctx.fillStyle = excludedFill;
+        ctx.fillRect(rx, top, rw, height);
+      }
+    }
+
+    if (Number.isFinite(xStart) && xStart >= left && xStart <= left + width) {
+      ctx.strokeStyle = seg.excluded ? "rgba(161, 161, 170, 0.65)" : accent;
+      ctx.lineWidth = Math.max(1, dpr);
+      ctx.setLineDash([4 * dpr, 3 * dpr]);
+      ctx.beginPath();
+      ctx.moveTo(xStart, top);
+      ctx.lineTo(xStart, top + height);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const tag = `#${seg.id} ${seg.label}`.slice(0, 18);
+      ctx.font = `600 ${9 * dpr}px ${CANVAS_SANS_FONT}`;
+      const tw = ctx.measureText(tag).width + 8 * dpr;
+      const th = 14 * dpr;
+      const bx = Math.min(left + width - tw - 2 * dpr, xStart + 3 * dpr);
+      const by = top + 3 * dpr;
+      ctx.fillStyle = pillBg;
+      ctx.fillRect(bx, by, tw, th);
+      ctx.strokeStyle = seg.excluded ? "rgba(161, 161, 170, 0.5)" : accent;
+      ctx.lineWidth = Math.max(0.8, 0.8 * dpr);
+      ctx.strokeRect(bx, by, tw, th);
+      ctx.fillStyle = pillText;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tag, bx + 4 * dpr, by + th / 2);
     }
   }
   ctx.restore();
@@ -221,6 +288,13 @@ function StackedLane({
             if (isRawRef.current) {
               drawSampleDots(u, [1]);
             }
+            drawSegments(
+              u,
+              anchorSecRef.current,
+              useAppStore.getState().segments,
+              theme === "dark"
+            );
+
             if (measureModeRef.current) {
               drawAbCursors(u, anchorSecRef.current, cursorARef.current, cursorBRef.current);
             }
@@ -469,6 +543,15 @@ export function WaveformWidget({
     ) ?? DEFAULT_SCOPE_CHANNELS;
   const toggleScopeChannel = useAppStore((s) => s.toggleScopeChannel);
   const saveExport = useAppStore((s) => s.saveExport);
+  const segments = useAppStore((s) => s.segments);
+  const segmentFocusRequest = useAppStore((s) => s.segmentFocusRequest);
+  const createRangeSegment = useAppStore((s) => s.createRangeSegment);
+  const openExportModal = useAppStore((s) => s.openExportModal);
+
+  const segmentsRef = useRef<DataSegment[]>(segments);
+  segmentsRef.current = segments;
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
 
   const [presetWindowSec, setPresetWindowSec] = useState<TimebaseWindow>(5);
   const [viewWindowSec, setViewWindowSec] = useState<number>(5);
@@ -836,6 +919,13 @@ export function WaveformWidget({
               }
             }
 
+            drawSegments(
+              u,
+              anchorSecRef.current,
+              segmentsRef.current,
+              themeRef.current === "dark"
+            );
+
             if (measureModeRef.current) {
               drawAbCursors(u, anchorSecRef.current, cursorARef.current, cursorBRef.current);
             }
@@ -1142,7 +1232,20 @@ export function WaveformWidget({
       plot.setData(slice.data);
       plot.setScale("x", { min: -win, max: 0 });
     });
-  }, [refreshTick, layoutMode, boundChannels, hiddenMap]);
+  }, [refreshTick, layoutMode, boundChannels, hiddenMap, segments]);
+
+  useEffect(() => {
+    if (!segmentFocusRequest) return;
+    const span = Math.max(0.05, segmentFocusRequest.endSec - segmentFocusRequest.startSec);
+    const pad = span * 0.06;
+    const nextWin = Math.min(240, Math.max(0.05, span + pad * 2));
+    const nextEnd = segmentFocusRequest.endSec + pad;
+    viewWindowRef.current = nextWin;
+    frozenEndRef.current = nextEnd;
+    setViewWindowSec(nextWin);
+    setFrozenEndSec(nextEnd);
+    bumpRefresh();
+  }, [segmentFocusRequest]);
 
   const rawIndices = Array.from({ length: channelCount }, (_, i) => i);
   const derivedIndices = derivedChannels
@@ -1158,6 +1261,10 @@ export function WaveformWidget({
   }));
 
   const handleExportCsv = async () => {
+    if (segments.length > 0) {
+      openExportModal({ scope: "split_dir" });
+      return;
+    }
     const chs = boundChannels.length > 0 ? boundChannels : rawIndices;
     const csv = telemetryBus.exportCsv(
       chs,
@@ -1495,17 +1602,30 @@ export function WaveformWidget({
                 : `Δt = ${dtMs?.toFixed(2)} ms · f = ${freqHz ? `${freqHz.toFixed(2)} Hz` : "--"}`}
             </span>
             {(cursorA || cursorB) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setCursorA(null);
-                  setCursorB(null);
-                  bumpRefresh();
-                }}
-                className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                清除游标
-              </button>
+              <div className="flex items-center gap-2">
+                {cursorA && cursorB && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      createRangeSegment(cursorA.absSec * 1000, cursorB.absSec * 1000)
+                    }
+                    className="px-1.5 py-0.2 rounded border border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[10px] text-[var(--accent)] cursor-pointer"
+                  >
+                    存为片段
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCursorA(null);
+                    setCursorB(null);
+                    bumpRefresh();
+                  }}
+                  className="text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  清除游标
+                </button>
+              </div>
             )}
           </div>
           {rangeStats.length > 0 && (

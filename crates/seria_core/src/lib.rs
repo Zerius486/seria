@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod analytics;
 pub mod error;
+pub mod layout_preview;
 pub mod protocol;
 pub mod recorder;
 pub mod serial;

@@ -1,0 +1,120 @@
+{
+  "$schema": "../../schemas/seria-config.schema.json",
+  "profileName": "FOC 电机调试",
+  "sourceKind": "serial",
+  "protocol": "just_float",
+  "baudRate": 921600,
+  "channels": [
+    { "index": 0, "alias": "Iq_ref", "unit": "A" },
+    { "index": 1, "alias": "Iq", "unit": "A" },
+    { "index": 2, "alias": "Speed", "unit": "rpm" },
+    { "index": 3, "alias": "Bus_V", "unit": "V" },
+    { "index": 4, "alias": "Temp", "unit": "°C" }
+  ],
+  "customSliders": [
+    {
+      "id": "sl_kp",
+      "name": "Kp",
+      "val": 1.85,
+      "min": 0,
+      "max": 5,
+      "step": 0.05,
+      "digits": 2,
+      "template": "set Kp={{val}}",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "sendOnRelease": true
+    },
+    {
+      "id": "sl_ki",
+      "name": "Ki",
+      "val": 0.24,
+      "min": 0,
+      "max": 2,
+      "step": 0.01,
+      "digits": 2,
+      "template": "set Ki={{val}}",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "sendOnRelease": true
+    }
+  ],
+  "parameterPresets": [
+    { "id": "p_soft", "name": "柔和增益", "color": "default", "autoSplitSegment": "soft_pid", "values": { "Kp": 1.2, "Ki": 0.12 } },
+    { "id": "p_fast", "name": "激进响应", "color": "primary", "autoSplitSegment": "fast_pid", "values": { "Kp": 2.4, "Ki": 0.35 } }
+  ],
+  "debugButtons": [
+    {
+      "id": "btn_arm",
+      "name": "电机使能",
+      "group": "电源与安全",
+      "kind": "toggle",
+      "color": "success",
+      "hotkey": "alt+1",
+      "confirm": true,
+      "payload": "motor enable",
+      "offPayload": "motor disable",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "intervalMs": 0
+    },
+    {
+      "id": "btn_zero",
+      "name": "编码器归零",
+      "group": "电源与安全",
+      "kind": "trigger",
+      "color": "warning",
+      "hotkey": "alt+2",
+      "payload": "enc zero",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "intervalMs": 0
+    },
+    {
+      "id": "btn_step",
+      "name": "阶跃 2.0A",
+      "group": "激励测试",
+      "kind": "macro",
+      "color": "primary",
+      "hotkey": "alt+3",
+      "autoSplitSegment": "step_2A",
+      "payload": "iq 2.0",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "intervalMs": 0,
+      "steps": [
+        { "payload": "iq 0.0", "mode": "text", "delayMs": 300 },
+        { "payload": "iq 2.0", "mode": "text", "delayMs": 1200 },
+        { "payload": "iq 0.0", "mode": "text", "delayMs": 0 }
+      ]
+    },
+    {
+      "id": "btn_jog",
+      "name": "点动 0.5A",
+      "group": "激励测试",
+      "kind": "momentary",
+      "color": "default",
+      "payload": "iq 0.5",
+      "releasePayload": "iq 0.0",
+      "mode": "text",
+      "lineEnding": "lf",
+      "checksum": "none",
+      "intervalMs": 0
+    }
+  ],
+  "widgets": {
+    "scope_1": { "id": "scope_1", "kind": "scope", "title": "电流与转速", "scopeChannels": [0, 1] },
+    "controls": { "id": "controls", "kind": "controls" },
+    "segments": { "id": "segments", "kind": "segments", "title": "数据分段" }
+  },
+  "layout": [
+    { "i": "scope_1", "x": 0, "y": 0, "w": 16, "h": 20 },
+    { "i": "controls", "x": 16, "y": 0, "w": 8, "h": 12 },
+    { "i": "segments", "x": 16, "y": 12, "w": 8, "h": 8 }
+  ]
+}

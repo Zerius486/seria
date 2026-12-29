@@ -367,7 +367,7 @@ mod tests {
         )
         .unwrap();
         let list_v: Value = serde_json::from_str(&list).unwrap();
-        assert_eq!(list_v["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list_v["result"]["tools"].as_array().unwrap().len(), 15);
 
         let call = handle_mcp_line(
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"seria_get_raw_window","arguments":{"maxFrames":10}}}"#,
@@ -581,5 +581,79 @@ mod tests {
         srv.stop();
         drop(blocker);
         let _ = std::fs::remove_file(disc);
+    }
+
+    #[test]
+    fn rpc_and_mcp_segments_export_and_layout_preview() {
+        let host = DummyHost::new();
+        seed_connected_state(&host.state);
+        let stop = AtomicBool::new(false);
+
+        let split1 = dispatch_rpc_method(
+            "seria_segment_split",
+            &json!({ "label": "kp14", "atMs": 100.0 }),
+            &host,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(split1["segment"]["id"], 1);
+        let split2 = dispatch_rpc_method(
+            "seria_segment_split",
+            &json!({ "label": "kp18", "atMs": 300.0 }),
+            &host,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(split2["segment"]["id"], 2);
+
+        let upd = dispatch_rpc_method(
+            "seria_segment_update",
+            &json!({ "id": 1, "excluded": true }),
+            &host,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(upd["segment"]["excluded"], true);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "seria_rpc_export_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let exp = dispatch_rpc_method(
+            "seria_export_data",
+            &json!({
+                "source": "buffer",
+                "format": "npy",
+                "scope": "split_dir",
+                "outputPath": tmp.to_string_lossy(),
+                "includeExcluded": false,
+                "zeroBasedTime": true
+            }),
+            &host,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(exp["totalFiles"], 1);
+        let _ = fs::remove_dir_all(&tmp);
+
+        let preview_line = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "seria_preview_config_layout",
+                "arguments": {
+                    "configJson": r#"{"layout":[{"i":"scope_1","x":0,"y":0,"w":16,"h":20},{"i":"controls","x":16,"y":0,"w":8,"h":12},{"i":"segments","x":16,"y":12,"w":8,"h":8}]}"#,
+                    "includeSvg": false
+                }
+            }
+        })
+        .to_string();
+        let reply_str = handle_mcp_line(&preview_line, &|_m, _a| Err("offline".into())).unwrap();
+        let reply: Value = serde_json::from_str(&reply_str).unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let body: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["fitsSingleScreen"], true);
     }
 }

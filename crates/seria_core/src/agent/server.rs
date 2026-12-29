@@ -780,6 +780,129 @@ pub fn dispatch_rpc_method(
         "seria_record_capture" => handle_record_capture(params, host, stop_flag),
         "seria_set_slider" => handle_set_slider(params, host),
         "seria_run_command" => handle_run_command(params, host),
+        "seria_segment_list" => Ok(json!({ "segments": state.list_segments() })),
+        "seria_segment_split" => {
+            let label = params
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let note = params
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let at_ms = params.get("atMs").and_then(|v| v.as_f64());
+            let emitter = host.ui_emitter();
+            let (seg, all, seq) = state.split_segment(
+                label,
+                note,
+                "api",
+                at_ms,
+                emitter.as_deref(),
+            );
+            Ok(json!({ "segment": seg, "segments": all, "startSeq": seq }))
+        }
+        "seria_segment_update" => {
+            let id = params
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| (-32602, "缺少参数 id".into()))?;
+            let label = params
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let note = params
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let excluded = params.get("excluded").and_then(|v| v.as_bool());
+            let start_ms = params.get("startMs").and_then(|v| v.as_f64());
+            let end_ms = params.get("endMs").map(|v| v.as_f64());
+            let emitter = host.ui_emitter();
+            let (seg, all) = state
+                .update_segment(id, label, note, excluded, start_ms, end_ms, emitter.as_deref())
+                .map_err(|e| (-32000, e.to_string()))?;
+            Ok(json!({ "segment": seg, "segments": all }))
+        }
+        "seria_export_data" => {
+            let req: crate::recorder::export::ExportRequest =
+                serde_json::from_value(params.clone())
+                    .map_err(|e| (-32602, format!("无效导出参数: {e}")))?;
+            let res = crate::recorder::export::export_data_package(&req, state)
+                .map_err(|e| (-32000, e.to_string()))?;
+            serde_json::to_value(res).map_err(|e| (-32000, e.to_string()))
+        }
+        "seria_load_config" => {
+            let config_path = params
+                .get("configPath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let raw_json = if let Some(raw) = params.get("configJson").and_then(|v| v.as_str()) {
+                raw.to_string()
+            } else if let Some(p) = config_path {
+                fs::read_to_string(p)
+                    .map_err(|e| (-32000, format!("读取配置失败 `{p}`: {e}")))?
+            } else {
+                return Err((-32602, "需提供 configPath 或 configJson".into()));
+            };
+            let _: Value = serde_json::from_str(&raw_json)
+                .map_err(|e| (-32602, format!("配置 JSON 无效: {e}")))?;
+            if let Some(em) = host.ui_emitter() {
+                em.emit_event(
+                    "config-load-request",
+                    json!({ "rawJson": raw_json, "path": config_path }),
+                );
+            }
+            Ok(json!({ "ok": true, "path": config_path, "bytes": raw_json.len() }))
+        }
+        "seria_preview_config_layout" => {
+            let raw_json = if let Some(raw) = params.get("configJson").and_then(|v| v.as_str()) {
+                raw.to_string()
+            } else if let Some(p) = params.get("configPath").and_then(|v| v.as_str()) {
+                fs::read_to_string(p)
+                    .map_err(|e| (-32000, format!("读取配置失败 `{p}`: {e}")))?
+            } else {
+                return Err((-32602, "需提供 configPath 或 configJson".into()));
+            };
+            let opts = crate::layout_preview::LayoutPreviewOptions {
+                width: params.get("width").and_then(|v| v.as_u64()).unwrap_or(1440) as u32,
+                height: params.get("height").and_then(|v| v.as_u64()).unwrap_or(900) as u32,
+                theme: params
+                    .get("theme")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("light")
+                    .to_string(),
+                tab_id: params
+                    .get("tabId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                include_svg: params
+                    .get("includeSvg")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+            };
+            let mut res = crate::layout_preview::preview_config_layout(&raw_json, &opts)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let out_svg_path = params
+                .get("outSvgPath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let (Some(p), Some(svg)) = (out_svg_path, res.svg.as_ref()) {
+                let pb = std::path::Path::new(p);
+                if let Some(parent) = pb.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    let _ = fs::create_dir_all(parent);
+                }
+                fs::write(pb, svg.as_bytes())
+                    .map_err(|e| (-32000, format!("写入 SVG 预览失败: {e}")))?;
+                res.svg = None;
+            }
+            let mut val = serde_json::to_value(res).map_err(|e| (-32000, e.to_string()))?;
+            if let (Some(p), Some(obj)) = (out_svg_path, val.as_object_mut()) {
+                obj.insert("outSvgPath".into(), json!(p));
+            }
+            Ok(val)
+        }
         _ => Err((-32601, format!("Unknown method `{method}`"))),
     }
 }

@@ -12,7 +12,15 @@ import { CustomSelect, type SelectOption } from "../../components/ui/CustomSelec
 import { Switch } from "../../components/ui/Switch";
 import { isTauriRuntime, sendTemplatePayload } from "../../lib/ipc";
 import { useAppStore } from "../../stores/useAppStore";
-import type { ChecksumKind, CustomSliderDef } from "../../types/telemetry";
+import type { ChecksumKind, CustomSliderDef, DebugButtonColor, QuickCommandDef } from "../../types/telemetry";
+
+const BUTTON_COLOR_STYLE: Record<DebugButtonColor, { border: string; bg: string; fg: string }> = {
+  default: { border: "var(--border-strong)", bg: "var(--bg-elevated)", fg: "var(--text-primary)" },
+  primary: { border: "var(--accent)", bg: "var(--accent-soft)", fg: "var(--accent)" },
+  success: { border: "var(--success)", bg: "var(--success-soft)", fg: "var(--success)" },
+  warning: { border: "var(--warning)", bg: "var(--warning-soft)", fg: "var(--warning)" },
+  danger: { border: "var(--danger)", bg: "var(--danger-soft)", fg: "var(--danger)" },
+};
 
 type DeckTab = "commands" | "sliders" | "joystick";
 
@@ -239,10 +247,33 @@ export function ControlsWidget() {
   const addCustomSlider = useAppStore((s) => s.addCustomSlider);
   const updateCustomSlider = useAppStore((s) => s.updateCustomSlider);
   const removeCustomSlider = useAppStore((s) => s.removeCustomSlider);
+  const parameterPresets = useAppStore((s) => s.parameterPresets);
+  const applyParameterPreset = useAppStore((s) => s.applyParameterPreset);
+  const splitSegmentNow = useAppStore((s) => s.splitSegmentNow);
   const dispatchPayload = useAppStore((s) => s.dispatchPayload);
   const connected = useAppStore((s) => s.connected);
   const pushLog = useAppStore((s) => s.pushLog);
   const estopSeq = useAppStore((s) => s.estopSeq);
+
+  const [toggleStates, setToggleStates] = useState<Record<string, boolean>>({});
+  const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const macroAbortRef = useRef<number>(0);
+  const heldMomentaryRef = useRef<QuickCommandDef | null>(null);
+
+  const releaseHeldMomentary = () => {
+    const held = heldMomentaryRef.current;
+    if (!held) return;
+    heldMomentaryRef.current = null;
+    if (held.releasePayload) {
+      void dispatchPayload(held.releasePayload, held.mode, held.lineEnding, held.checksum);
+    }
+  };
+
+  useEffect(() => {
+    const onBlur = () => releaseHeldMomentary();
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  });
 
   const [tab, setTab] = useState<DeckTab>(() => {
     if (
@@ -286,9 +317,74 @@ export function ControlsWidget() {
     if (estopSeq !== prevEstopSeqRef.current) {
       prevEstopSeqRef.current = estopSeq;
       joyDragRef.current = false;
+      macroAbortRef.current += 1;
+      releaseHeldMomentary();
+      setToggleStates({});
+      setConfirmingId(null);
       setJoy({ x: 0, y: 0 });
     }
   }, [estopSeq]);
+
+  const executeDeckButton = async (cmd: QuickCommandDef, skipConfirm = false) => {
+    if (cmd.confirm && !skipConfirm) {
+      setConfirmingId(cmd.id);
+      window.setTimeout(() => setConfirmingId((cur) => (cur === cmd.id ? null : cur)), 3000);
+      return;
+    }
+    setConfirmingId(null);
+    if (cmd.autoSplitSegment) {
+      splitSegmentNow(cmd.autoSplitSegment, `button: ${cmd.name}`, "button");
+    }
+    const kind = cmd.kind ?? "trigger";
+    if (kind === "toggle") {
+      const nextOn = !toggleStates[cmd.id];
+      setToggleStates((prev) => ({ ...prev, [cmd.id]: nextOn }));
+      const payload = nextOn ? cmd.payload : cmd.offPayload || cmd.payload;
+      await dispatchPayload(payload, cmd.mode, cmd.lineEnding, cmd.checksum);
+      return;
+    }
+    if (kind === "macro" && cmd.steps?.length) {
+      const token = ++macroAbortRef.current;
+      for (const step of cmd.steps) {
+        if (macroAbortRef.current !== token) break;
+        await dispatchPayload(
+          step.payload,
+          step.mode,
+          step.lineEnding ?? (step.mode === "text" ? "lf" : "none"),
+          step.checksum ?? "none"
+        );
+        if (step.delayMs && step.delayMs > 0) {
+          await new Promise((res) => window.setTimeout(res, step.delayMs));
+        }
+      }
+      return;
+    }
+    if (cmd.intervalMs > 0) {
+      await togglePeriodicCommand(cmd);
+      return;
+    }
+    await dispatchPayload(cmd.payload, cmd.mode, cmd.lineEnding, cmd.checksum);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      const parts: string[] = [];
+      if (e.ctrlKey || e.metaKey) parts.push("ctrl");
+      if (e.altKey) parts.push("alt");
+      if (e.shiftKey) parts.push("shift");
+      parts.push(e.key.toLowerCase());
+      const combo = parts.join("+");
+      const hit = quickCommands.find((c) => c.hotkey?.trim().toLowerCase() === combo);
+      if (hit) {
+        e.preventDefault();
+        void executeDeckButton(hit);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const sendSliderVal = (s: CustomSliderDef, v: number) => {
     if (isTauriRuntime() && connected) {
@@ -500,77 +596,145 @@ export function ControlsWidget() {
             </div>
           )}
 
+          {parameterPresets.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 shrink-0">
+              {parameterPresets.map((p) => {
+                const st = BUTTON_COLOR_STYLE[p.color ?? "primary"];
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => {
+                      applyParameterPreset(p);
+                      const updated = useAppStore.getState().customSliders;
+                      for (const sl of updated) {
+                        if (p.values[sl.name] !== undefined || p.values[sl.id] !== undefined) {
+                          sendSliderVal(sl, sl.val);
+                        }
+                      }
+                    }}
+                    className="h-6 px-2 rounded-md border text-[10.5px] font-medium cursor-pointer transition hover:opacity-90"
+                    style={{ borderColor: st.border, backgroundColor: st.bg, color: st.fg }}
+                  >
+                    {p.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {quickCommands.length === 0 ? (
             <div className="flex-1 flex flex-col items-center justify-center text-center text-[var(--text-muted)] p-4">
-              <span>暂无自定义指令</span>
+              <span>暂无自定义按键或指令</span>
               <span className="text-[11px] mt-1">
-                点击“新增指令”配置任意 Text / HEX 报文、自动 CRC 校验与定时循环
+                点击“新增指令”或导入 `.seria.json` 配置分组按键台、双态开关、宏序列与自动分段
               </span>
             </div>
           ) : (
-            <div className="space-y-1.5">
-              {quickCommands.map((cmd) => {
-                const running = !!activePeriodicLoops[cmd.id];
-                return (
-                  <div
-                    key={cmd.id}
-                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-medium text-[var(--text-primary)] truncate">
-                          {cmd.name}
-                        </span>
-                        <span className="px-1 rounded border border-[var(--border-subtle)] text-[10px] font-num uppercase text-[var(--text-muted)]">
-                          {cmd.mode}
-                          {cmd.checksum !== "none" ? `+${cmd.checksum}` : ""}
-                        </span>
-                      </div>
-                      <div className="text-[11px] font-terminal text-[var(--text-muted)] truncate">
-                        {cmd.payload}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      {cmd.intervalMs > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => void togglePeriodicCommand(cmd)}
-                          title={`后端定时循环 (${cmd.intervalMs}ms)`}
-                          className="h-6 px-1.5 inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[10px] font-num cursor-pointer"
+            <div className="space-y-2.5">
+              {Object.entries(
+                quickCommands.reduce<Record<string, QuickCommandDef[]>>((acc, cmd) => {
+                  const g = cmd.group?.trim() || "常用按键";
+                  (acc[g] ||= []).push(cmd);
+                  return acc;
+                }, {})
+              ).map(([groupName, items]) => (
+                <div key={groupName} className="space-y-1">
+                  <div className="text-[10px] font-medium uppercase tracking-wider text-[var(--text-muted)] px-0.5">
+                    {groupName}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {items.map((cmd) => {
+                      const running = !!activePeriodicLoops[cmd.id];
+                      const toggledOn = !!toggleStates[cmd.id];
+                      const awaitingConfirm = confirmingId === cmd.id;
+                      const kind = cmd.kind ?? "trigger";
+                      const tone = BUTTON_COLOR_STYLE[cmd.color ?? "default"];
+                      const isActive = running || toggledOn;
+                      return (
+                        <div
+                          key={cmd.id}
+                          className="group/btn relative flex items-stretch rounded-md border overflow-hidden transition"
                           style={{
-                            color: running ? "var(--success)" : "var(--text-secondary)",
+                            borderColor: awaitingConfirm
+                              ? "var(--danger)"
+                              : isActive
+                              ? "var(--success)"
+                              : tone.border,
+                            backgroundColor: isActive ? "var(--success-soft)" : tone.bg,
                           }}
                         >
-                          {running ? <Square className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
-                          <span>{cmd.intervalMs}ms</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void dispatchPayload(
-                            cmd.payload,
-                            cmd.mode,
-                            cmd.lineEnding,
-                            cmd.checksum
-                          )
-                        }
-                        className="h-6 px-2 inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:border-[var(--border-strong)] text-[11px] cursor-pointer"
-                      >
-                        <Send className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => removeQuickCommand(cmd.id)}
-                        className="p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
+                          <button
+                            type="button"
+                            onPointerDown={() => {
+                              if (kind === "momentary") {
+                                heldMomentaryRef.current = cmd;
+                                if (cmd.autoSplitSegment) {
+                                  splitSegmentNow(cmd.autoSplitSegment, `btn: ${cmd.name}`, "button");
+                                }
+                                void dispatchPayload(cmd.payload, cmd.mode, cmd.lineEnding, cmd.checksum);
+                              }
+                            }}
+                            onPointerUp={() => {
+                              if (kind === "momentary") releaseHeldMomentary();
+                            }}
+                            onPointerCancel={() => {
+                              if (kind === "momentary") releaseHeldMomentary();
+                            }}
+                            onPointerLeave={() => {
+                              if (kind === "momentary") releaseHeldMomentary();
+                            }}
+                            onClick={() => {
+                              if (kind === "momentary") return;
+                              void executeDeckButton(cmd);
+                            }}
+                            title={`${cmd.payload}${cmd.autoSplitSegment ? ` · 自动分段: ${cmd.autoSplitSegment}` : ""}`}
+                            className="flex-1 min-w-0 px-2.5 py-2 text-left cursor-pointer flex flex-col justify-between gap-0.5"
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span
+                                className="font-medium text-[11.5px] truncate"
+                                style={{ color: awaitingConfirm ? "var(--danger)" : tone.fg }}
+                              >
+                                {awaitingConfirm ? "再点确认?" : cmd.name}
+                              </span>
+                              {cmd.hotkey && (
+                                <span className="px-1 rounded bg-[var(--bg-canvas)]/70 border border-[var(--border-subtle)] text-[9px] font-num uppercase text-[var(--text-muted)] shrink-0">
+                                  {cmd.hotkey}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 text-[9.5px] font-num text-[var(--text-muted)] truncate">
+                              <span className="uppercase">{kind === "trigger" && cmd.intervalMs > 0 ? `${cmd.intervalMs}ms` : kind}</span>
+                              {cmd.autoSplitSegment && (
+                                <span className="text-[var(--accent)]">· SEG</span>
+                              )}
+                            </div>
+                          </button>
+                          {cmd.intervalMs > 0 && kind === "trigger" && (
+                            <button
+                              type="button"
+                              onClick={() => void togglePeriodicCommand(cmd)}
+                              title="启停定时循环"
+                              className="px-1.5 border-l border-[var(--border-subtle)] flex items-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              {running ? <Square className="w-2.5 h-2.5 text-[var(--success)]" /> : <Play className="w-2.5 h-2.5" />}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => removeQuickCommand(cmd.id)}
+                            title="移除按键"
+                            className="opacity-0 group-hover/btn:opacity-100 absolute top-0.5 right-0.5 p-0.5 rounded bg-[var(--bg-card)]/90 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer transition"
+                          >
+                            <Trash2 className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
                   </div>
-                );
-              })}
+                </div>
+              ))}
             </div>
           )}
         </div>

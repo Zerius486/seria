@@ -42,7 +42,7 @@ export function StatusBar() {
   const recordingFrames = useAppStore((s) => s.recordingFrames);
   const recordingMarkers = useAppStore((s) => s.recordingMarkers);
   const lastRecording = useAppStore((s) => s.lastRecording);
-  const exportLastRecordingCsv = useAppStore((s) => s.exportLastRecordingCsv);
+  const openExportModal = useAppStore((s) => s.openExportModal);
   const dismissLastRecording = useAppStore((s) => s.dismissLastRecording);
   const dtr = useAppStore((s) => s.dtr);
   const rts = useAppStore((s) => s.rts);
@@ -136,12 +136,12 @@ export function StatusBar() {
             <div className="inline-flex items-center gap-1 px-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[10px]">
               <button
                 type="button"
-                onClick={() => void exportLastRecordingCsv()}
-                title={`将上次录包 (${lastRecording.mcapPath}) 转为完整 CSV`}
+                onClick={() => openExportModal({ scope: "all" })}
+                title={`导出上次录包 (${lastRecording.mcapPath})`}
                 className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <Download className="w-2.5 h-2.5" />
-                <span>导出完整 CSV ({lastRecording.frames})</span>
+                <span>导出录包 ({lastRecording.frames})</span>
               </button>
               <button
                 type="button"

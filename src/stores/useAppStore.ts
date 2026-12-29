@@ -15,6 +15,7 @@ import {
   listPorts,
   loadReplayFile,
   pickSaveFilePath,
+  readTextFile,
   resetEstop,
   resetMetrics,
   resolveAgentAction,
@@ -30,6 +31,7 @@ import {
   stopPeriodicTx,
   stopRecording,
   syncAgentWorkspace,
+  syncSegments,
   triggerEstop,
 } from "../lib/ipc";
 import { parseCsvReplayText } from "../lib/replayParser";
@@ -42,9 +44,12 @@ import type {
   ChecksumKind,
   ControlMetrics,
   CustomSliderDef,
+  DataSegment,
   DerivedChannelDef,
+  ExportScope,
   LogEntry,
   MetricSnapshot,
+  ParameterPresetDef,
   PendingAgentAction,
   PortInfo,
   PresetId,
@@ -53,6 +58,7 @@ import type {
   ReplayDataset,
   ReplayState,
   ScopeWidgetId,
+  SegmentMode,
   SerialDataBits,
   SerialFlowControl,
   SerialParity,
@@ -75,10 +81,11 @@ const WORKSPACE_STORAGE_KEY = "seria.workspace.v2";
 const LEGACY_WORKSPACE_STORAGE_KEY = "seria.workspace.v1";
 
 export const WIDGET_CATALOG: WidgetMeta[] = [
-  { kind: "scope", title: "示波器", titleEn: "Oscilloscope", minW: 8, minH: 6, defaultW: 16, defaultH: 12, multiInstance: true },
-  { kind: "xy_plot", title: "XY 相平面", titleEn: "XY Phase Plot", minW: 6, minH: 7, defaultW: 10, defaultH: 12, multiInstance: true },
+  { kind: "scope", title: "示波器", titleEn: "Oscilloscope", minW: 8, minH: 6, defaultW: 16, defaultH: 10, multiInstance: true },
+  { kind: "xy_plot", title: "XY 相平面", titleEn: "XY Phase Plot", minW: 6, minH: 7, defaultW: 10, defaultH: 10, multiInstance: true },
   { kind: "stat_gauge", title: "数值仪表盘", titleEn: "Stat Gauge", minW: 6, minH: 6, defaultW: 12, defaultH: 10, multiInstance: true },
-  { kind: "metrics", title: "实时指标统计", titleEn: "Control Metrics", minW: 6, minH: 7, defaultW: 8, defaultH: 16 },
+  { kind: "segments", title: "数据分段", titleEn: "Data Segments", minW: 6, minH: 6, defaultW: 8, defaultH: 8 },
+  { kind: "metrics", title: "实时指标统计", titleEn: "Control Metrics", minW: 6, minH: 7, defaultW: 8, defaultH: 10 },
   { kind: "fft", title: "实时 FFT 频谱", titleEn: "FFT Spectrum", minW: 8, minH: 6, defaultW: 12, defaultH: 10 },
   { kind: "attitude", title: "3D 姿态指示", titleEn: "3D Attitude", minW: 6, minH: 7, defaultW: 8, defaultH: 10 },
   { kind: "controls", title: "指令与参数发送台", titleEn: "Controls & Sliders", minW: 6, minH: 7, defaultW: 8, defaultH: 12 },
@@ -87,26 +94,30 @@ export const WIDGET_CATALOG: WidgetMeta[] = [
 
 export const PRESET_LAYOUTS: Record<PresetId, LayoutItem[]> = {
   standard: [
-    { i: "scope_1", x: 0, y: 0, w: 16, h: 12, minW: 8, minH: 6 },
-    { i: "metrics", x: 16, y: 0, w: 8, h: 16, minW: 6, minH: 7 },
-    { i: "scope_2", x: 0, y: 12, w: 16, h: 13, minW: 8, minH: 5 },
-    { i: "terminal", x: 16, y: 16, w: 8, h: 9, minW: 6, minH: 5 },
+    { i: "scope_1", x: 0, y: 0, w: 16, h: 20, minW: 8, minH: 6 },
+    { i: "controls", x: 16, y: 0, w: 8, h: 12, minW: 6, minH: 7 },
+    { i: "segments", x: 16, y: 12, w: 8, h: 8, minW: 6, minH: 6 },
+  ],
+  terminal_deck: [
+    { i: "scope_1", x: 0, y: 0, w: 16, h: 20, minW: 8, minH: 6 },
+    { i: "controls", x: 16, y: 0, w: 8, h: 11, minW: 6, minH: 7 },
+    { i: "terminal", x: 16, y: 11, w: 8, h: 9, minW: 6, minH: 5 },
   ],
   scope: [
-    { i: "scope_1", x: 0, y: 0, w: 24, h: 13, minW: 8, minH: 6 },
-    { i: "scope_2", x: 0, y: 13, w: 24, h: 12, minW: 8, minH: 5 },
+    { i: "scope_1", x: 0, y: 0, w: 24, h: 10, minW: 8, minH: 6 },
+    { i: "scope_2", x: 0, y: 10, w: 24, h: 10, minW: 8, minH: 5 },
   ],
   analysis: [
-    { i: "scope_1", x: 0, y: 0, w: 16, h: 13, minW: 8, minH: 6 },
-    { i: "attitude", x: 16, y: 0, w: 8, h: 13, minW: 6, minH: 7 },
-    { i: "fft", x: 0, y: 13, w: 16, h: 12, minW: 8, minH: 6 },
-    { i: "metrics", x: 16, y: 13, w: 8, h: 12, minW: 6, minH: 7 },
+    { i: "scope_1", x: 0, y: 0, w: 16, h: 10, minW: 8, minH: 6 },
+    { i: "attitude", x: 16, y: 0, w: 8, h: 10, minW: 6, minH: 7 },
+    { i: "fft", x: 0, y: 10, w: 16, h: 10, minW: 8, minH: 6 },
+    { i: "metrics", x: 16, y: 10, w: 8, h: 10, minW: 6, minH: 7 },
   ],
   xy_gauge: [
-    { i: "scope_1", x: 0, y: 0, w: 14, h: 12, minW: 8, minH: 6 },
-    { i: "xy_1", x: 14, y: 0, w: 10, h: 12, minW: 6, minH: 7 },
-    { i: "gauge_1", x: 0, y: 12, w: 16, h: 13, minW: 6, minH: 6 },
-    { i: "controls", x: 16, y: 12, w: 8, h: 13, minW: 6, minH: 7 },
+    { i: "scope_1", x: 0, y: 0, w: 14, h: 10, minW: 8, minH: 6 },
+    { i: "xy_1", x: 14, y: 0, w: 10, h: 10, minW: 6, minH: 7 },
+    { i: "gauge_1", x: 0, y: 10, w: 16, h: 10, minW: 6, minH: 6 },
+    { i: "controls", x: 16, y: 10, w: 8, h: 10, minW: 6, minH: 7 },
   ],
   blank: [],
 };
@@ -156,6 +167,7 @@ function createDefaultWidgets(
         bitLabels: Array.from({ length: 16 }, (_, i) => `B${i}`),
       },
     },
+    segments: { id: "segments", kind: "segments", title: "数据分段" },
     metrics: { id: "metrics", kind: "metrics" },
     fft: { id: "fft", kind: "fft" },
     attitude: { id: "attitude", kind: "attitude" },
@@ -284,6 +296,11 @@ interface PersistedWorkspace {
   widgets?: Record<string, WidgetInstance>;
   customSliders: CustomSliderDef[];
   quickCommands: QuickCommandDef[];
+  debugButtons?: QuickCommandDef[];
+  parameterPresets?: ParameterPresetDef[];
+  profileName?: string;
+  channels?: { index: number; alias?: string; unit?: string }[];
+  loadedConfigPath?: string | null;
 }
 
 const DEFAULT_AGENT_BRIDGE_CONFIG: AgentBridgeConfig = {
@@ -435,6 +452,8 @@ function saveWorkspace(state: AppState) {
       widgets: state.widgets,
       customSliders: state.customSliders,
       quickCommands: state.quickCommands,
+      parameterPresets: state.parameterPresets,
+      loadedConfigPath: state.loadedConfigPath ?? undefined,
     };
     localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(snapshot));
   } catch {
@@ -553,6 +572,11 @@ interface AppState {
 
   customSliders: CustomSliderDef[];
   quickCommands: QuickCommandDef[];
+  parameterPresets: ParameterPresetDef[];
+  segments: DataSegment[];
+  segmentMode: SegmentMode;
+  segmentFocusRequest: { id: number; startSec: number; endSec: number; seq: number } | null;
+  loadedConfigPath: string | null;
 
   frameRateHz: number;
   renderFps: number;
@@ -572,6 +596,9 @@ interface AppState {
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   paletteOpen: boolean;
+  exportModalOpen: boolean;
+  exportPreset: { scope?: ExportScope; segmentId?: number; rangeStartMs?: number; rangeEndMs?: number } | null;
+  configPreview: { rawJson: string; path?: string | null } | null;
   toasts: ToastItem[];
 
   agentBridgeConfig: AgentBridgeConfig;
@@ -584,6 +611,26 @@ interface AppState {
   openSettings: (tab?: SettingsTab) => void;
   setSettingsTab: (tab: SettingsTab) => void;
   setPaletteOpen: (open: boolean) => void;
+  openExportModal: (preset?: { scope?: ExportScope; segmentId?: number; rangeStartMs?: number; rangeEndMs?: number } | null) => void;
+  closeExportModal: () => void;
+  openConfigPreview: (rawJson: string, path?: string | null) => void;
+  closeConfigPreview: () => void;
+  loadConfigFileWithPreview: (path: string) => Promise<void>;
+  reloadLastConfig: () => Promise<void>;
+
+  setSegmentMode: (mode: SegmentMode) => void;
+  replaceSegmentsFromBackend: (segments: DataSegment[]) => void;
+  splitSegmentNow: (label?: string, note?: string, source?: string) => void;
+  startGatedSegment: (label?: string) => void;
+  endActiveSegment: () => void;
+  createRangeSegment: (startMs: number, endMs: number, label?: string) => void;
+  updateSegment: (id: number, patch: Partial<DataSegment>) => void;
+  deleteSegment: (id: number) => void;
+  mergeWithNextSegment: (id: number) => void;
+  clearSegments: () => void;
+  focusSegment: (id: number) => void;
+
+  applyParameterPreset: (preset: ParameterPresetDef) => void;
 
   initAgentBridge: () => Promise<void>;
   updateAgentBridgeConfig: (partial: Partial<AgentBridgeConfig>) => Promise<void>;
@@ -694,7 +741,7 @@ interface AppState {
   pushToast: (level: ToastItem["level"], title: string, detail?: string) => void;
   dismissToast: (id: number) => void;
   exportWorkspaceJson: () => string;
-  importWorkspaceJson: (raw: string) => boolean;
+  importWorkspaceJson: (raw: string, sourcePath?: string | null) => boolean;
   saveExport: (filename: string, content: string) => Promise<void>;
 }
 
@@ -786,7 +833,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   customSliders: persisted.customSliders ?? [],
-  quickCommands: persisted.quickCommands ?? [],
+  quickCommands: persisted.quickCommands ?? persisted.debugButtons ?? [],
+  parameterPresets: persisted.parameterPresets ?? [],
+  segments: [],
+  segmentMode: "continuous",
+  segmentFocusRequest: null,
+  loadedConfigPath: persisted.loadedConfigPath ?? null,
 
   frameRateHz: 0,
   renderFps: 0,
@@ -813,6 +865,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   settingsOpen: false,
   settingsTab: "protocol",
   paletteOpen: false,
+  exportModalOpen: false,
+  exportPreset: null,
+  configPreview: null,
   toasts: [],
 
   agentBridgeConfig: {
@@ -832,6 +887,172 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ settingsOpen: true, settingsTab: tab ?? s.settingsTab })),
   setSettingsTab: (settingsTab) => set({ settingsTab }),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
+  openExportModal: (preset = null) =>
+    set({ exportModalOpen: true, exportPreset: preset }),
+  closeExportModal: () => set({ exportModalOpen: false, exportPreset: null }),
+  openConfigPreview: (rawJson, path = null) =>
+    set({ configPreview: { rawJson, path } }),
+  closeConfigPreview: () => set({ configPreview: null }),
+  loadConfigFileWithPreview: async (path) => {
+    try {
+      const raw = await readTextFile(path);
+      JSON.parse(raw);
+      set({ configPreview: { rawJson: raw, path } });
+    } catch (err) {
+      get().pushLog("ERR", String(err));
+      get().pushToast("error", "配置读取失败", String(err));
+    }
+  },
+  reloadLastConfig: async () => {
+    const p = get().loadedConfigPath;
+    if (!p || !isTauriRuntime()) {
+      get().pushToast("info", "当前未关联外部 JSON 配置文件");
+      return;
+    }
+    try {
+      const raw = await readTextFile(p);
+      const ok = get().importWorkspaceJson(raw, p);
+      if (ok) get().pushToast("success", "已重载配置文件", p);
+    } catch (err) {
+      get().pushToast("error", "重载配置失败", String(err));
+    }
+  },
+
+  setSegmentMode: (segmentMode) => set({ segmentMode }),
+  replaceSegmentsFromBackend: (segments) => set({ segments }),
+  splitSegmentNow: (label, note = "", source = "manual") => {
+    const segs = get().segments;
+    const nowSec = telemetryBus.hasData() ? telemetryBus.getLatestTimestampSec() : 0;
+    const nowMs = nowSec * 1000;
+    const nextId = segs.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+    const closed = segs.map((s) =>
+      s.endMs === null ? { ...s, endMs: Math.max(s.startMs, nowMs) } : s
+    );
+    const created: DataSegment = {
+      id: nextId,
+      label: label?.trim() || `Seg ${nextId}`,
+      startMs: nowMs,
+      endMs: null,
+      excluded: false,
+      note,
+      source,
+    };
+    const next = [...closed, created];
+    set({ segments: next });
+    if (isTauriRuntime()) void syncSegments(next).catch(() => {});
+    get().pushLog("INFO", `[SEG #${created.id}] ${created.label} @ ${(nowMs / 1000).toFixed(2)}s`);
+  },
+  startGatedSegment: (label) => {
+    const segs = get().segments;
+    const nowMs = (telemetryBus.hasData() ? telemetryBus.getLatestTimestampSec() : 0) * 1000;
+    const nextId = segs.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+    const closed = segs.map((s) =>
+      s.endMs === null ? { ...s, endMs: Math.max(s.startMs, nowMs) } : s
+    );
+    const created: DataSegment = {
+      id: nextId,
+      label: label?.trim() || `Seg ${nextId}`,
+      startMs: nowMs,
+      endMs: null,
+      excluded: false,
+      note: "",
+      source: "manual",
+    };
+    const next = [...closed, created];
+    set({ segments: next });
+    if (isTauriRuntime()) void syncSegments(next).catch(() => {});
+  },
+  endActiveSegment: () => {
+    const nowMs = (telemetryBus.hasData() ? telemetryBus.getLatestTimestampSec() : 0) * 1000;
+    const next = get().segments.map((s) =>
+      s.endMs === null ? { ...s, endMs: Math.max(s.startMs, nowMs) } : s
+    );
+    set({ segments: next });
+    if (isTauriRuntime()) void syncSegments(next).catch(() => {});
+  },
+  createRangeSegment: (startMs, endMs, label) => {
+    const lo = Math.min(startMs, endMs);
+    const hi = Math.max(startMs, endMs);
+    if (hi - lo < 1) return;
+    const segs = get().segments;
+    const nextId = segs.reduce((m, s) => Math.max(m, s.id), 0) + 1;
+    const created: DataSegment = {
+      id: nextId,
+      label: label?.trim() || `Range ${nextId}`,
+      startMs: lo,
+      endMs: hi,
+      excluded: false,
+      note: "",
+      source: "manual",
+    };
+    const next = [...segs, created].sort((a, b) => a.startMs - b.startMs);
+    set({ segments: next });
+    if (isTauriRuntime()) void syncSegments(next).catch(() => {});
+    get().pushToast("success", `已保存片段 #${created.id}`, created.label);
+  },
+  updateSegment: (id, patch) => {
+    const next = get().segments.map((s) => (s.id === id ? { ...s, ...patch } : s));
+    set({ segments: next });
+    if (isTauriRuntime()) void syncSegments(next).catch(() => {});
+  },
+  deleteSegment: (id) => {
+    const next = get().segments.filter((s) => s.id !== id);
+    set({ segments: next });
+    if (isTauriRuntime()) void syncSegments(next).catch(() => {});
+  },
+  mergeWithNextSegment: (id) => {
+    const sorted = [...get().segments].sort((a, b) => a.startMs - b.startMs);
+    const idx = sorted.findIndex((s) => s.id === id);
+    if (idx < 0 || idx >= sorted.length - 1) return;
+    const cur = sorted[idx];
+    const nxt = sorted[idx + 1];
+    const merged: DataSegment = {
+      ...cur,
+      endMs: nxt.endMs,
+      label: cur.label,
+      note: [cur.note, nxt.note].filter(Boolean).join(" / "),
+    };
+    const next = [...sorted.slice(0, idx), merged, ...sorted.slice(idx + 2)];
+    set({ segments: next });
+    if (isTauriRuntime()) void syncSegments(next).catch(() => {});
+  },
+  clearSegments: () => {
+    set({ segments: [] });
+    if (isTauriRuntime()) void syncSegments([]).catch(() => {});
+  },
+  focusSegment: (id) => {
+    const seg = get().segments.find((s) => s.id === id);
+    if (!seg) return;
+    const endSec =
+      seg.endMs !== null
+        ? seg.endMs / 1000
+        : telemetryBus.hasData()
+        ? telemetryBus.getLatestTimestampSec()
+        : seg.startMs / 1000 + 1;
+    set({
+      segmentFocusRequest: {
+        id: seg.id,
+        startSec: seg.startMs / 1000,
+        endSec: Math.max(seg.startMs / 1000 + 0.05, endSec),
+        seq: Date.now(),
+      },
+    });
+  },
+  applyParameterPreset: (preset) => {
+    if (preset.autoSplitSegment) {
+      get().splitSegmentNow(preset.autoSplitSegment, `preset: ${preset.name}`, "button");
+    }
+    const nextSliders = get().customSliders.map((s) => {
+      const target = preset.values[s.name] ?? preset.values[s.id];
+      if (typeof target !== "number" || !Number.isFinite(target)) return s;
+      const clamped = Number(Math.max(s.min, Math.min(s.max, target)).toFixed(s.digits));
+      return { ...s, val: clamped };
+    });
+    set({ customSliders: nextSliders });
+    saveWorkspace(get());
+    syncAgentWorkspaceNow(get());
+    get().pushLog("INFO", `Applied preset: ${preset.name}`);
+  },
 
   initAgentBridge: async () => {
     if (!isTauriRuntime()) return;
@@ -1753,6 +1974,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       channelCount: Math.max(1, Math.min(MAX_RAW_CHANNELS, dataset.channelCount)),
       channelAliases: aliases,
       channelUnits: units,
+      segments: dataset.segments ?? [],
       replay: {
         active: true,
         dataset,
@@ -2147,19 +2369,38 @@ export const useAppStore = create<AppState>((set, get) => ({
         widgets: s.widgets,
         customSliders: s.customSliders,
         quickCommands: s.quickCommands,
+        debugButtons: s.quickCommands,
+        parameterPresets: s.parameterPresets,
       },
       null,
       2
     );
   },
 
-  importWorkspaceJson: (raw) => {
+  importWorkspaceJson: (raw, sourcePath?: string | null) => {
     try {
       const rawParsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
       const fromV1 = !rawParsed.version || rawParsed.version.startsWith("1.2");
       const parsed = migrateWorkspaceObject(rawParsed, fromV1);
       const derived = parsed.derivedChannels ?? get().derivedChannels;
       telemetryBus.setDerivedDefs(derived);
+
+      const mergedAliases = { ...(parsed.channelAliases ?? get().channelAliases) };
+      const mergedUnits = { ...(parsed.channelUnits ?? get().channelUnits) };
+      if (Array.isArray(rawParsed.channels)) {
+        for (const ch of rawParsed.channels) {
+          if (typeof ch.index === "number" && ch.index >= 0 && ch.index < MAX_RAW_CHANNELS) {
+            if (ch.alias?.trim()) mergedAliases[ch.index] = ch.alias.trim();
+            if (ch.unit !== undefined) mergedUnits[ch.index] = ch.unit.trim();
+          }
+        }
+      }
+
+      const incomingButtons = rawParsed.debugButtons ?? parsed.quickCommands;
+      const incomingPresets = rawParsed.parameterPresets ?? get().parameterPresets;
+      const hasExplicitLayout =
+        (Array.isArray(rawParsed.tabs) && rawParsed.tabs.length > 0) ||
+        Array.isArray(rawParsed.layout);
 
       let policyDowngraded = false;
       const mergedBridge: AgentBridgeConfig = parsed.agentBridgeConfig
@@ -2170,13 +2411,34 @@ export const useAppStore = create<AppState>((set, get) => ({
         policyDowngraded = true;
       }
 
-      const nextTabs = parsed.tabs && parsed.tabs.length > 0 ? parsed.tabs : get().tabs;
-      const nextActiveTabId =
+      let nextTabs = parsed.tabs && parsed.tabs.length > 0 ? parsed.tabs : get().tabs;
+      let nextActiveTabId =
         parsed.activeTabId && nextTabs.some((t) => t.id === parsed.activeTabId)
           ? parsed.activeTabId
           : nextTabs[0].id;
+      const nextWidgets: Record<string, WidgetInstance> = {
+        ...createDefaultWidgets(get().scopeBindings),
+        ...(parsed.widgets ?? get().widgets),
+      };
+
+      if (!hasExplicitLayout && (incomingButtons?.length || parsed.customSliders?.length || incomingPresets.length)) {
+        const cleanLayout = PRESET_LAYOUTS.standard.map((x) => ({ ...x }));
+        const tabTitle = rawParsed.profileName?.trim() || "调试工作台";
+        nextTabs = [{ id: "tab_main", title: tabTitle, preset: "standard", layout: cleanLayout }];
+        nextActiveTabId = "tab_main";
+      } else if (Array.isArray(rawParsed.layout) && !Array.isArray(rawParsed.tabs)) {
+        const tabTitle = rawParsed.profileName?.trim() || "主工作台";
+        nextTabs = [
+          {
+            id: "tab_main",
+            title: tabTitle,
+            preset: rawParsed.activePreset ?? "standard",
+            layout: rawParsed.layout.map((x) => ({ ...x })),
+          },
+        ];
+        nextActiveTabId = "tab_main";
+      }
       const activeTab = nextTabs.find((t) => t.id === nextActiveTabId) ?? nextTabs[0];
-      const nextWidgets = parsed.widgets ?? get().widgets;
 
       set({
         locale: parsed.locale ?? get().locale,
@@ -2196,8 +2458,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         regexPattern: parsed.regexPattern ?? get().regexPattern,
         structSchema: parsed.structSchema ?? get().structSchema,
         echoParsedLines: parsed.echoParsedLines ?? get().echoParsedLines,
-        channelAliases: parsed.channelAliases ?? get().channelAliases,
-        channelUnits: parsed.channelUnits ?? get().channelUnits,
+        channelAliases: mergedAliases,
+        channelUnits: mergedUnits,
         derivedChannels: derived,
         scopeBindings: syncScopeBindingsFromWidgets(nextWidgets),
         metricsRefChannel: parsed.metricsRefChannel ?? get().metricsRefChannel,
@@ -2208,7 +2470,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         attitudeBinding: parsed.attitudeBinding ?? get().attitudeBinding,
         estopPayload: parsed.estopPayload ?? get().estopPayload,
         estopMode: parsed.estopMode ?? get().estopMode,
-        // Preserve local sessionsDir rather than trusting imported paths
         agentBridgeConfig: mergedBridge,
         udpMirrorConfig: parsed.udpMirrorConfig
           ? { ...DEFAULT_UDP_MIRROR_CONFIG, ...parsed.udpMirrorConfig }
@@ -2219,7 +2480,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         activePreset: activeTab.preset,
         layout: activeTab.layout.map((x) => ({ ...x })),
         customSliders: parsed.customSliders ?? get().customSliders,
-        quickCommands: parsed.quickCommands ?? get().quickCommands,
+        quickCommands: incomingButtons ?? get().quickCommands,
+        parameterPresets: incomingPresets,
+        loadedConfigPath: sourcePath !== undefined ? sourcePath : get().loadedConfigPath,
       });
       saveWorkspace(get());
       void get().initAgentBridge();

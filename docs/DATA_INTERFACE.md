@@ -69,17 +69,22 @@
   - `channels`（JSON 字符串）
   - `quality`（JSON 字符串）
   - `markers`（JSON 字符串）
+  - `segments`（JSON 字符串，向后兼容 `#[serde(default)]`）
 
 | Topic | Schema | Encoding | Payload 字段 |
 | --- | --- | --- | --- |
 | `/seria/telemetry` | `seria.TelemetryFrame` | `json` | `t_ms`、`seq`、`values[]`、`ch0..chN`（以及去重后的通道别名字段，支持 Unicode/中文） |
 | `/seria/markers` | `seria.MarkerEvent` | `json` | `t_ms`、`label`、`note` |
+| `/seria/segments` | `seria.SegmentEvent` | `json` | `t_ms`、`segments[]`（`id`、`label`、`startMs`、`endMs`、`excluded`、`note`、`source`） |
 | `/seria/tx` | `seria.TxEvent` | `json` | `t_ms`、`source`（`manual` / `slider` / `periodic` / `estop`）、`mode`、`payloadPreview`、`rawHex` |
 | `/seria/logs` | `seria.LogEvent` | `json` | `t_ms`、`level`、`message` |
 
-### 1.3 无损流式 CSV 导出
+### 1.3 Rust 原生多格式高速导出（CSV / MCAP / NumPy `.npy`）
 
-`seria` 提供两遍式 $\mathcal{O}(1)$ 内存流式导出（`export_mcap_to_csv`），首遍扫描全部通道与别名，次遍逐帧写出 `t_ms` 与最短往返无损浮点文本，适合导入 MATLAB / Excel / pandas / PlotJuggler。
+`seria` 提供两遍式 $\mathcal{O}(1)$ 内存流式 CSV 导出（`export_mcap_to_csv`），以及面向分段分析的原生高速导出引擎（`export_data_package`）：
+
+- **格式**：无损 `.csv`（含 `time_s,segment_id,segment_label,...`）、标准 `.mcap`（单线程 Zstd，保留 `/seria/segments`）、纯 Rust **NumPy `.npy` v1.0 目录包**（`timestamps.npy` `<f8`、`channels.npy` `<f4` `(N, C)`、`segment_ids.npy` `<i8`、`meta.json`，`np.load()` 直接零解析读取）。
+- **范围**：`all`（单文件含分段列）、`split_dir`（按有效分段拆目录并写出 `manifest.json`，自动跳过 `excluded` 段，支持每段 `zeroBasedTime` 从 `0.0s` 归零）、`segment`（指定单段或时间区间）。
 
 ---
 
@@ -162,6 +167,12 @@
 | `seria_record_capture` | 控制录制（`start` / `stop` / `marker` / `capture_for`） |
 | `seria_set_slider` | 受控修改白名单滑块参数（受只读/确认/限幅与 E-STOP 联锁约束） |
 | `seria_run_command` | 受控执行白名单快捷指令（受只读/确认与 E-STOP 联锁约束） |
+| `seria_segment_split` | 实时/指定时刻切分并开启新数据分段（返回 `segment`、`segments`、`startSeq`） |
+| `seria_segment_list` | 列出当前会话全部数据分段 |
+| `seria_segment_update` | 更新指定分段名称、备注、`excluded` 屏蔽状态或起止时间 |
+| `seria_export_data` | 调用 Rust 导出引擎输出 `.csv` / `.mcap` / NumPy `.npy` 包（支持 `split_dir` 与时间归零） |
+| `seria_load_config` | 向运行中的桌面端热加载 `.seria.json`（保留安全策略降级与本机录包目录） |
+| `seria_preview_config_layout` | **支持离线直接调用**：检查 `.seria.json` 24×20 排布溢出/重叠/拥挤/缺控件，返回 ASCII 网格、像素诊断与 SVG |
 
 ### 3.5 MCP stdio 入口
 

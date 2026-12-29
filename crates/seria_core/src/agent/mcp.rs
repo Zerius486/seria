@@ -96,6 +96,11 @@ where
                         }))
                     }
                 }
+            } else if tool_name == "seria_preview_config_layout" {
+                match call_rpc(tool_name, &args) {
+                    Ok(v) => Ok(v),
+                    Err(_) => preview_layout_offline(&args),
+                }
             } else {
                 call_rpc(tool_name, &args)
             };
@@ -337,6 +342,139 @@ fn tool_definitions() -> Value {
                 "required": ["name", "reason"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "seria_segment_split",
+            "description": "在当前波形时间轴切分并开启新的数据分段（返回新分段 ID、起始时间与帧序号），用于自动化试验分段标注。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "label": { "type": "string", "description": "分段名称，例如 step_kp185" },
+                    "note": { "type": "string", "description": "可选备注" },
+                    "atMs": { "type": "number", "description": "可选指定时间戳（ms）" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "seria_segment_list",
+            "description": "列出当前会话的全部数据分段。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "seria_segment_update",
+            "description": "修改指定分段的名称、备注、屏蔽状态（excluded）或起止时间。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "integer", "minimum": 1 },
+                    "label": { "type": "string" },
+                    "note": { "type": "string" },
+                    "excluded": { "type": "boolean" },
+                    "startMs": { "type": "number" },
+                    "endMs": { "type": ["number", "null"] }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "seria_export_data",
+            "description": "调用 Rust 原生高速导出引擎将数据导出为 csv / mcap / npy 包（支持 split_dir 按分段拆分目录与时间戳归零）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string", "enum": ["buffer", "recording"], "default": "buffer" },
+                    "mcapPath": { "type": "string" },
+                    "format": { "type": "string", "enum": ["csv", "mcap", "npy"], "default": "csv" },
+                    "scope": { "type": "string", "enum": ["all", "split_dir", "segment"], "default": "all" },
+                    "outputPath": { "type": "string" },
+                    "channels": { "type": "array", "items": { "type": "integer", "minimum": 0, "maximum": 71 } },
+                    "segmentIds": { "type": "array", "items": { "type": "integer", "minimum": 1 } },
+                    "includeExcluded": { "type": "boolean", "default": false },
+                    "zeroBasedTime": { "type": "boolean", "default": true }
+                },
+                "required": ["outputPath"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "seria_load_config",
+            "description": "向运行中的 seria 桌面端热加载 .seria.json 配置文件（强制保留安全策略降级与本机录包路径）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "configPath": { "type": "string" },
+                    "configJson": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "seria_preview_config_layout",
+            "description": "离线或在线预览 .seria.json 的 24×20 单屏排布：检测溢出/重叠/拥挤/缺控件，返回 ASCII 网格、像素边界诊断与可选 SVG 文件。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "configPath": { "type": "string" },
+                    "configJson": { "type": "string" },
+                    "width": { "type": "integer", "minimum": 640, "maximum": 3840, "default": 1440 },
+                    "height": { "type": "integer", "minimum": 480, "maximum": 2160, "default": 900 },
+                    "theme": { "type": "string", "enum": ["light", "dark"], "default": "light" },
+                    "tabId": { "type": "string" },
+                    "outSvgPath": { "type": "string" },
+                    "includeSvg": { "type": "boolean", "default": true }
+                },
+                "additionalProperties": false
+            }
         }
     ])
+}
+
+fn preview_layout_offline(args: &Value) -> Result<Value, String> {
+    let raw_json = if let Some(raw) = args.get("configJson").and_then(|v| v.as_str()) {
+        raw.to_string()
+    } else if let Some(p) = args.get("configPath").and_then(|v| v.as_str()) {
+        fs::read_to_string(p).map_err(|e| format!("读取配置失败 `{p}`: {e}"))?
+    } else {
+        return Err("需提供 configPath 或 configJson".into());
+    };
+    let opts = crate::layout_preview::LayoutPreviewOptions {
+        width: args.get("width").and_then(|v| v.as_u64()).unwrap_or(1440) as u32,
+        height: args.get("height").and_then(|v| v.as_u64()).unwrap_or(900) as u32,
+        theme: args
+            .get("theme")
+            .and_then(|v| v.as_str())
+            .unwrap_or("light")
+            .to_string(),
+        tab_id: args.get("tabId").and_then(|v| v.as_str()).map(str::to_string),
+        include_svg: args
+            .get("includeSvg")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    };
+    let mut res =
+        crate::layout_preview::preview_config_layout(&raw_json, &opts).map_err(|e| e.to_string())?;
+    let out_svg = args
+        .get("outSvgPath")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let (Some(p), Some(svg)) = (out_svg, res.svg.as_ref()) {
+        let pb = std::path::Path::new(p);
+        if let Some(parent) = pb.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(pb, svg.as_bytes()).map_err(|e| format!("写入 SVG 预览失败: {e}"))?;
+        res.svg = None;
+    }
+    let mut val = serde_json::to_value(res).map_err(|e| e.to_string())?;
+    if let (Some(p), Some(obj)) = (out_svg, val.as_object_mut()) {
+        obj.insert("outSvgPath".into(), json!(p));
+    }
+    Ok(val)
 }

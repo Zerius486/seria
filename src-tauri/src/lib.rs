@@ -2,9 +2,11 @@ pub mod commands;
 
 use seria_core::serial::{SessionManager, TelemetryEvent};
 use seria_core::{TelemetrySink, UiEventEmitter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, RunEvent};
+
+pub struct LaunchConfigPath(pub Mutex<Option<String>>);
 
 struct TauriEventEmitter(AppHandle);
 
@@ -24,12 +26,19 @@ impl TelemetrySink for TauriChannelSink {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    let launch_cfg = args
+        .windows(2)
+        .find(|w| w[0] == "--config")
+        .map(|w| w[1].clone());
+
     let manager = Arc::new(SessionManager::default());
     let manager_cleanup = manager.clone();
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(manager)
+        .manage(LaunchConfigPath(Mutex::new(launch_cfg)))
         .setup(|app| {
             let mgr = app.state::<Arc<SessionManager>>();
             mgr.set_ui_emitter(Arc::new(TauriEventEmitter(app.handle().clone())));
@@ -67,6 +76,11 @@ pub fn run() {
             commands::resolve_agent_action,
             commands::configure_udp_mirror,
             commands::get_udp_mirror_status,
+            commands::sync_segments,
+            commands::split_record_segment,
+            commands::export_data_package,
+            commands::read_text_file,
+            commands::get_launch_config_path,
         ])
         .build(tauri::generate_context!())
         .expect("error while building seria tauri application");

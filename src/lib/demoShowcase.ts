@@ -449,8 +449,14 @@ const SHOWCASE_SLIDERS: CustomSliderDef[] = [
 const SHOWCASE_COMMANDS: QuickCommandDef[] = [
   {
     id: "cmd_enable",
-    name: "Enable Motor",
+    name: "电机使能",
+    group: "电源与安全",
+    kind: "toggle",
+    color: "success",
+    hotkey: "alt+1",
+    confirm: true,
     payload: "motor enable",
+    offPayload: "motor disable",
     mode: "text",
     lineEnding: "lf",
     checksum: "none",
@@ -458,7 +464,11 @@ const SHOWCASE_COMMANDS: QuickCommandDef[] = [
   },
   {
     id: "cmd_zero",
-    name: "Zero Encoder",
+    name: "编码器归零",
+    group: "电源与安全",
+    kind: "trigger",
+    color: "warning",
+    hotkey: "alt+2",
     payload: "enc zero",
     mode: "text",
     lineEnding: "lf",
@@ -466,22 +476,30 @@ const SHOWCASE_COMMANDS: QuickCommandDef[] = [
     intervalMs: 0,
   },
   {
+    id: "cmd_step",
+    name: "阶跃 2.0 rad",
+    group: "激励测试",
+    kind: "macro",
+    color: "primary",
+    hotkey: "alt+3",
+    autoSplitSegment: "step_2.0",
+    payload: "pos 2.0",
+    mode: "text",
+    lineEnding: "lf",
+    checksum: "none",
+    intervalMs: 0,
+  },
+  {
     id: "cmd_hb",
-    name: "Heartbeat 5Hz",
+    name: "心跳 5Hz",
+    group: "激励测试",
+    kind: "trigger",
+    color: "default",
     payload: "AA 55 00 01",
     mode: "hex",
     lineEnding: "none",
     checksum: "crc16_modbus",
     intervalMs: 200,
-  },
-  {
-    id: "cmd_stat",
-    name: "Read Status",
-    payload: "AA 55 0F 00",
-    mode: "hex",
-    lineEnding: "none",
-    checksum: "crc16_modbus",
-    intervalMs: 0,
   },
 ];
 
@@ -585,6 +603,18 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
         steadyStateErr: 0.0021,
       },
       snapshots: WORKBENCH_SNAPSHOTS,
+      customSliders: SHOWCASE_SLIDERS,
+      quickCommands: SHOWCASE_COMMANDS,
+      parameterPresets: [
+        { id: "p_soft", name: "柔和增益", color: "default", autoSplitSegment: "soft_pid", values: { Kp: 1.2, Ki: 0.12 } },
+        { id: "p_fast", name: "激进响应", color: "primary", autoSplitSegment: "fast_pid", values: { Kp: 2.2, Ki: 0.35 } },
+      ],
+      segments: [
+        { id: 1, label: "空载预热", startMs: 7000, endMs: 7450, excluded: true, note: "", source: "manual" },
+        { id: 2, label: "Kp=1.40 阶跃", startMs: 7450, endMs: 8950, excluded: false, note: "", source: "button" },
+        { id: 3, label: "Kp=1.85 阶跃", startMs: 8950, endMs: 10450, excluded: false, note: "", source: "button" },
+        { id: 4, label: "稳态保持", startMs: 10450, endMs: null, excluded: false, note: "", source: "manual" },
+      ],
       logs: buildWorkbenchLogs(),
       frameRateHz: 1000,
       renderFps: 60,
@@ -737,10 +767,10 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
     const wbLayout = PRESET_LAYOUTS.standard.map((x) => ({ ...x }));
     const xyLayout = PRESET_LAYOUTS.xy_gauge.map((x) => ({ ...x }));
     const analysisLayout = [
-      { i: "scope_1", x: 0, y: 0, w: 16, h: 13, minW: 8, minH: 6 },
+      { i: "scope_1", x: 0, y: 0, w: 16, h: 10, minW: 8, minH: 6 },
       { i: "attitude", x: 16, y: 0, w: 8, h: 10, minW: 6, minH: 7 },
-      { i: "fft", x: 0, y: 13, w: 16, h: 12, minW: 8, minH: 6 },
-      { i: "metrics", x: 16, y: 10, w: 8, h: 15, minW: 6, minH: 7 },
+      { i: "fft", x: 0, y: 10, w: 16, h: 10, minW: 8, minH: 6 },
+      { i: "metrics", x: 16, y: 10, w: 8, h: 10, minW: 6, minH: 7 },
     ];
     document.documentElement.dataset.theme = theme;
     useAppStore.setState({
@@ -827,10 +857,10 @@ export function applyShowcaseScene(scene: ShowcaseScene): () => void {
   } else {
     const pid = buildPidDataset();
     const ctrlLayout = [
-      { i: "scope_1", x: 0, y: 0, w: 14, h: 13, minW: 8, minH: 6 },
-      { i: "scope_2", x: 0, y: 13, w: 14, h: 12, minW: 8, minH: 5 },
-      { i: "controls", x: 14, y: 0, w: 10, h: 15, minW: 6, minH: 7 },
-      { i: "terminal", x: 14, y: 15, w: 10, h: 10, minW: 6, minH: 5 },
+      { i: "scope_1", x: 0, y: 0, w: 14, h: 10, minW: 8, minH: 6 },
+      { i: "scope_2", x: 0, y: 10, w: 14, h: 10, minW: 8, minH: 5 },
+      { i: "controls", x: 14, y: 0, w: 10, h: 11, minW: 6, minH: 7 },
+      { i: "terminal", x: 14, y: 11, w: 10, h: 9, minW: 6, minH: 5 },
     ];
     const xyLayout = PRESET_LAYOUTS.xy_gauge.map((x) => ({ ...x }));
     const anaLayout = PRESET_LAYOUTS.analysis.map((x) => ({ ...x }));

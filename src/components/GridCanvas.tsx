@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { GridLayout, useContainerWidth } from "react-grid-layout";
 import {
   Activity,
@@ -10,6 +10,7 @@ import {
   LayoutGrid,
   LayoutDashboard,
   Plus,
+  Scissors,
   SlidersHorizontal,
   Terminal,
   X,
@@ -19,6 +20,7 @@ import { useAppStore, WIDGET_CATALOG } from "../stores/useAppStore";
 import { WaveformWidget } from "../features/plotter/WaveformWidget";
 import { XyPlotWidget } from "../features/plotter/XyPlotWidget";
 import { StatGaugeWidget } from "../features/analytics/StatGaugeWidget";
+import { SegmentWidget } from "../features/segments/SegmentWidget";
 import { MetricsWidget } from "../features/analytics/MetricsWidget";
 import { FftWidget } from "../features/fft/FftWidget";
 import { AttitudeWidget } from "../features/attitude/AttitudeWidget";
@@ -34,6 +36,8 @@ function WidgetHeaderIcon({ kind }: { kind: WidgetKind }) {
       return <Compass className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
     case "stat_gauge":
       return <LayoutDashboard className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
+    case "segments":
+      return <Scissors className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />;
     case "metrics":
       return <Gauge className="w-3.5 h-3.5 text-[var(--success)] shrink-0" />;
     case "fft":
@@ -51,8 +55,9 @@ function inferKind(id: string, instance?: WidgetInstance): WidgetKind {
   if (instance) return instance.kind;
   if (id.startsWith("xy")) return "xy_plot";
   if (id.startsWith("gauge")) return "stat_gauge";
+  if (id.startsWith("segments") || id.startsWith("seg_")) return "segments";
   if (id.startsWith("scope")) return "scope";
-  if (id === "metrics" || id === "fft" || id === "attitude" || id === "controls" || id === "terminal") {
+  if (id === "metrics" || id === "fft" || id === "attitude" || id === "controls" || id === "terminal" || id === "segments") {
     return id;
   }
   return "scope";
@@ -66,6 +71,8 @@ function renderWidgetBody(id: string, kind: WidgetKind) {
       return <XyPlotWidget widgetId={id} />;
     case "stat_gauge":
       return <StatGaugeWidget widgetId={id} />;
+    case "segments":
+      return <SegmentWidget />;
     case "metrics":
       return <MetricsWidget />;
     case "fft":
@@ -91,13 +98,33 @@ export function GridCanvas() {
   const addWidgetInstance = useAppStore((s) => s.addWidgetInstance);
   const removeWidget = useAppStore((s) => s.removeWidget);
   const [interacting, setInteracting] = useState(false);
+  const [containerHeight, setContainerHeight] = useState(760);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    setContainerHeight(el.clientHeight || 760);
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height;
+      if (h && h > 100) setContainerHeight(Math.floor(h));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [containerRef]);
+
+  const maxBottom = layout.reduce((acc, it) => Math.max(acc, it.y + it.h), 0);
+  const fitsSingleScreen = maxBottom <= 20;
+  const rowHeight =
+    fitsSingleScreen && containerHeight > 200
+      ? Math.max(20, Math.min(36, Math.floor((containerHeight - 20 - 19 * 8) / 20)))
+      : 24;
 
   return (
     <div
       ref={containerRef}
-      className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden ${
-        interacting ? "grid-backdrop-active" : "canvas-dots"
-      }`}
+      className={`flex-1 min-h-0 ${
+        fitsSingleScreen ? "overflow-y-auto" : "overflow-y-auto"
+      } overflow-x-hidden ${interacting ? "grid-backdrop-active" : "canvas-dots"}`}
     >
       {layout.length === 0 ? (
         <div className="h-full flex flex-col items-center justify-center gap-4 p-6">
@@ -134,7 +161,7 @@ export function GridCanvas() {
             layout={layout}
             gridConfig={{
               cols: 24,
-              rowHeight: 24,
+              rowHeight,
               margin: [8, 8],
               containerPadding: [10, 10],
             }}

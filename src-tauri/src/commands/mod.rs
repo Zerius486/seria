@@ -4,8 +4,10 @@ use seria_core::analytics::derived::DerivedChannelDef;
 use seria_core::error::AppError;
 use seria_core::protocol::checksum::ChecksumKind;
 use seria_core::recorder::{
+    export::{export_data_package as do_export_data_package, ExportRequest, ExportResult},
     export_mcap_to_csv as do_export_mcap_to_csv, load_replay_file as do_load_replay_file,
-    RecordMarker, RecordStartConfig, RecordingStatus, RecordingSummary, ReplayDataset,
+    DataSegmentMeta, RecordMarker, RecordStartConfig, RecordingStatus, RecordingSummary,
+    ReplayDataset,
 };
 use seria_core::serial::mirror::{UdpMirrorConfig, UdpMirrorStatus};
 use seria_core::serial::ports::PortInfo;
@@ -320,4 +322,57 @@ pub fn get_udp_mirror_status(
     state: State<'_, Arc<SessionManager>>,
 ) -> Result<UdpMirrorStatus, AppError> {
     state.get_udp_mirror_status()
+}
+
+#[tauri::command]
+pub fn sync_segments(
+    segments: Vec<DataSegmentMeta>,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    state.agent_state.replace_segments(segments.clone());
+    let _ = state.recorder.sync_segments(segments);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn split_record_segment(
+    label: Option<String>,
+    note: Option<String>,
+    source: Option<String>,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<serde_json::Value, AppError> {
+    let at_ms = state.recorder.current_rel_t_ms();
+    let (seg, all, seq) = state.agent_state.split_segment(
+        label,
+        note,
+        source.as_deref().unwrap_or("manual"),
+        at_ms,
+        None,
+    );
+    let _ = state.recorder.sync_segments(all.clone());
+    Ok(serde_json::json!({ "segment": seg, "segments": all, "startSeq": seq }))
+}
+
+#[tauri::command]
+pub async fn export_data_package(
+    request: ExportRequest,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<ExportResult, AppError> {
+    let mgr = state.inner().clone();
+    run_blocking(move || do_export_data_package(&request, &mgr.agent_state)).await
+}
+
+#[tauri::command]
+pub async fn read_text_file(path: String) -> Result<String, AppError> {
+    run_blocking(move || {
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| AppError::Message(format!("读取文件失败 `{path}`: {e}")))?;
+        Ok(content)
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn get_launch_config_path(state: State<'_, crate::LaunchConfigPath>) -> Option<String> {
+    state.0.lock().ok().and_then(|mut g| g.take())
 }

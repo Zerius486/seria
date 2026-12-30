@@ -31,6 +31,21 @@ pub trait AgentHost: Send + Sync + 'static {
         line_ending: String,
         checksum: ChecksumKind,
     ) -> Result<(), AppError>;
+    fn set_metrics_channels_optional(
+        &self,
+        _ref_channel: Option<usize>,
+        _actual_channel: Option<usize>,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
+    fn set_timebase_config(
+        &self,
+        _timebase_mode: Option<String>,
+        _sample_rate_hz: Option<f32>,
+        _timestamp_channel: Option<usize>,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
     fn ui_emitter(&self) -> Option<Arc<dyn UiEventEmitter>>;
 }
 
@@ -845,8 +860,36 @@ pub fn dispatch_rpc_method(
             } else {
                 return Err((-32602, "需提供 configPath 或 configJson".into()));
             };
-            let _: Value = serde_json::from_str(&raw_json)
+            let parsed_val: Value = serde_json::from_str(&raw_json)
                 .map_err(|e| (-32602, format!("配置 JSON 无效: {e}")))?;
+            let ref_ch = parsed_val
+                .get("metricsRefChannel")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            let act_ch = parsed_val
+                .get("metricsActualChannel")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            if ref_ch.is_some() || act_ch.is_some() {
+                host.set_metrics_channels_optional(ref_ch, act_ch)
+                    .map_err(|e| (-32000, e.to_string()))?;
+            }
+            let tb_mode = parsed_val
+                .get("timebaseMode")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let sr_hz = parsed_val
+                .get("sampleRateHz")
+                .and_then(|v| v.as_f64())
+                .map(|v| v as f32);
+            let ts_ch = parsed_val
+                .get("timestampChannel")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            if tb_mode.is_some() || sr_hz.is_some() || ts_ch.is_some() {
+                host.set_timebase_config(tb_mode, sr_hz, ts_ch)
+                    .map_err(|e| (-32000, e.to_string()))?;
+            }
             if let Some(em) = host.ui_emitter() {
                 em.emit_event(
                     "config-load-request",

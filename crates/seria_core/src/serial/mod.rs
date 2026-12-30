@@ -478,6 +478,36 @@ impl Default for FftConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+struct TimebaseConfig {
+    timebase_mode: String,
+    sample_rate_hz: f32,
+    timestamp_channel: usize,
+}
+
+impl Default for TimebaseConfig {
+    fn default() -> Self {
+        Self {
+            timebase_mode: "fixed_rate".into(),
+            sample_rate_hz: 1000.0,
+            timestamp_channel: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RuntimeHandles {
+    ch_cfg: Arc<Mutex<(usize, usize)>>,
+    ch_dirty: Arc<AtomicBool>,
+    fft_cfg: Arc<Mutex<FftConfig>>,
+    fft_dirty: Arc<AtomicBool>,
+    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
+    derived_dirty: Arc<AtomicBool>,
+    timebase_cfg: Arc<Mutex<TimebaseConfig>>,
+    timebase_dirty: Arc<AtomicBool>,
+    hex_cap: Arc<AtomicBool>,
+}
+
 struct ActiveSession {
     source_kind: String,
     endpoint: String,
@@ -496,6 +526,8 @@ pub struct SessionManager {
     fft_dirty: Arc<AtomicBool>,
     derived_config: Arc<Mutex<Vec<DerivedChannelDef>>>,
     derived_dirty: Arc<AtomicBool>,
+    timebase_config: Arc<Mutex<TimebaseConfig>>,
+    timebase_dirty: Arc<AtomicBool>,
     hex_capture: Arc<AtomicBool>,
     pub recorder: RecorderManager,
     pub udp_mirror: UdpMirrorManager,
@@ -515,6 +547,8 @@ impl Default for SessionManager {
             fft_dirty: Arc::new(AtomicBool::new(false)),
             derived_config: Arc::new(Mutex::new(Vec::new())),
             derived_dirty: Arc::new(AtomicBool::new(false)),
+            timebase_config: Arc::new(Mutex::new(TimebaseConfig::default())),
+            timebase_dirty: Arc::new(AtomicBool::new(false)),
             hex_capture: Arc::new(AtomicBool::new(false)),
             recorder: RecorderManager::default(),
             udp_mirror: UdpMirrorManager::default(),
@@ -557,6 +591,23 @@ impl AgentHost for SessionManager {
         SessionManager::send_payload(self, payload, mode, line_ending, checksum)
     }
 
+    fn set_metrics_channels_optional(
+        &self,
+        ref_channel: Option<usize>,
+        actual_channel: Option<usize>,
+    ) -> Result<(), AppError> {
+        SessionManager::set_metrics_channels_optional(self, ref_channel, actual_channel)
+    }
+
+    fn set_timebase_config(
+        &self,
+        timebase_mode: Option<String>,
+        sample_rate_hz: Option<f32>,
+        timestamp_channel: Option<usize>,
+    ) -> Result<(), AppError> {
+        SessionManager::set_timebase_config(self, timebase_mode, sample_rate_hz, timestamp_channel)
+    }
+
     fn ui_emitter(&self) -> Option<Arc<dyn UiEventEmitter>> {
         self.ui_emitter.lock().ok().and_then(|g| g.clone())
     }
@@ -581,6 +632,63 @@ impl SessionManager {
             actual_channel.min(TOTAL_STREAM_CHANNELS - 1),
         );
         self.analytics_dirty.store(true, Ordering::SeqCst);
+        self.agent_state.reset_metrics();
+        Ok(())
+    }
+
+    pub fn set_metrics_channels_optional(
+        &self,
+        ref_channel: Option<usize>,
+        actual_channel: Option<usize>,
+    ) -> Result<(), AppError> {
+        let mut guard = self
+            .analytics_channels
+            .lock()
+            .map_err(|_| AppError::Message("Analytics lock poisoned".into()))?;
+        if let Some(ref_ch) = ref_channel {
+            guard.0 = ref_ch.min(TOTAL_STREAM_CHANNELS - 1);
+        }
+        if let Some(act_ch) = actual_channel {
+            guard.1 = act_ch.min(TOTAL_STREAM_CHANNELS - 1);
+        }
+        self.analytics_dirty.store(true, Ordering::SeqCst);
+        self.agent_state.reset_metrics();
+        Ok(())
+    }
+
+    pub fn set_timebase_config(
+        &self,
+        timebase_mode: Option<String>,
+        sample_rate_hz: Option<f32>,
+        timestamp_channel: Option<usize>,
+    ) -> Result<(), AppError> {
+        let (updated_mode, updated_hz) = {
+            let mut guard = self
+                .timebase_config
+                .lock()
+                .map_err(|_| AppError::Message("Timebase lock poisoned".into()))?;
+            if let Some(mode) = timebase_mode {
+                guard.timebase_mode = match mode.trim() {
+                    "host_time" => "host_time".into(),
+                    "channel" => "channel".into(),
+                    _ => "fixed_rate".into(),
+                };
+            }
+            if let Some(hz) = sample_rate_hz {
+                if hz.is_finite() && hz >= 1.0 {
+                    guard.sample_rate_hz = hz;
+                }
+            }
+            if let Some(ch) = timestamp_channel {
+                guard.timestamp_channel = ch.min(MAX_STREAM_CHANNELS - 1);
+            }
+            (guard.timebase_mode.clone(), guard.sample_rate_hz)
+        };
+        self.timebase_dirty.store(true, Ordering::SeqCst);
+        self.analytics_dirty.store(true, Ordering::SeqCst);
+        self.agent_state
+            .update_timebase(Some(&updated_mode), Some(updated_hz));
+        self.agent_state.reset_metrics();
         Ok(())
     }
 
@@ -620,6 +728,7 @@ impl SessionManager {
 
     pub fn reset_metrics(&self) -> Result<(), AppError> {
         self.analytics_dirty.store(true, Ordering::SeqCst);
+        self.agent_state.reset_metrics();
         Ok(())
     }
 
@@ -751,6 +860,15 @@ impl SessionManager {
             self.derived_dirty.store(true, Ordering::SeqCst);
         }
 
+        if let Ok(mut tb) = self.timebase_config.lock() {
+            *tb = TimebaseConfig {
+                timebase_mode: config.timebase_mode.clone(),
+                sample_rate_hz: config.sample_rate_hz.max(1.0),
+                timestamp_channel: config.timestamp_channel.min(MAX_STREAM_CHANNELS - 1),
+            };
+        }
+        self.timebase_dirty.store(false, Ordering::SeqCst);
+
         let source_kind = config.source_kind.clone();
         let endpoint = config.endpoint.clone();
         let protocol_label = format!("{:?}", config.protocol).to_ascii_lowercase();
@@ -771,13 +889,17 @@ impl SessionManager {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = stop_flag.clone();
-        let ch_cfg = self.analytics_channels.clone();
-        let ch_dirty = self.analytics_dirty.clone();
-        let fft_cfg = self.fft_config.clone();
-        let fft_dirty = self.fft_dirty.clone();
-        let derived_cfg = self.derived_config.clone();
-        let derived_dirty = self.derived_dirty.clone();
-        let hex_cap = self.hex_capture.clone();
+        let runtime = RuntimeHandles {
+            ch_cfg: self.analytics_channels.clone(),
+            ch_dirty: self.analytics_dirty.clone(),
+            fft_cfg: self.fft_config.clone(),
+            fft_dirty: self.fft_dirty.clone(),
+            derived_cfg: self.derived_config.clone(),
+            derived_dirty: self.derived_dirty.clone(),
+            timebase_cfg: self.timebase_config.clone(),
+            timebase_dirty: self.timebase_dirty.clone(),
+            hex_cap: self.hex_capture.clone(),
+        };
         let rec_tap = self.recorder.tap();
         let mirror_tap = self.udp_mirror.tap();
         let agent_st = self.agent_state.clone();
@@ -796,13 +918,7 @@ impl SessionManager {
                             mode,
                             config,
                             stop_clone,
-                            ch_cfg,
-                            ch_dirty,
-                            fft_cfg,
-                            fft_dirty,
-                            derived_cfg,
-                            derived_dirty,
-                            hex_cap,
+                            runtime,
                             rec_tap,
                             mirror_tap,
                             agent_st,
@@ -832,13 +948,7 @@ impl SessionManager {
                             sock_rx,
                             last_peer_rx,
                             stop_clone,
-                            ch_cfg,
-                            ch_dirty,
-                            fft_cfg,
-                            fft_dirty,
-                            derived_cfg,
-                            derived_dirty,
-                            hex_cap,
+                            runtime,
                             rec_tap,
                             mirror_tap,
                             agent_st,
@@ -871,13 +981,7 @@ impl SessionManager {
                             listener,
                             tx_slot_rx,
                             stop_clone,
-                            ch_cfg,
-                            ch_dirty,
-                            fft_cfg,
-                            fft_dirty,
-                            derived_cfg,
-                            derived_dirty,
-                            hex_cap,
+                            runtime,
                             rec_tap,
                             mirror_tap,
                             agent_st,
@@ -934,13 +1038,7 @@ impl SessionManager {
                             config,
                             stream,
                             stop_clone,
-                            ch_cfg,
-                            ch_dirty,
-                            fft_cfg,
-                            fft_dirty,
-                            derived_cfg,
-                            derived_dirty,
-                            hex_cap,
+                            runtime,
                             rec_tap,
                             mirror_tap,
                             agent_st,
@@ -976,13 +1074,7 @@ impl SessionManager {
                             cmd_rx,
                             ready_rx,
                             stop_clone,
-                            ch_cfg,
-                            ch_dirty,
-                            fft_cfg,
-                            fft_dirty,
-                            derived_cfg,
-                            derived_dirty,
-                            hex_cap,
+                            runtime,
                             rec_tap,
                             mirror_tap,
                             agent_st,
@@ -1364,12 +1456,21 @@ impl HostTimePll {
         }
     }
 
+    fn reconfigure(&mut self, nominal_rate_hz: f32) {
+        self.est_dt_ms = (1000.0 / nominal_rate_hz.max(1.0) as f64).clamp(0.02, 1000.0);
+        self.last_burst_ms = None;
+    }
+
     fn assign_burst(&mut self, burst_now_ms: f64, count: usize) -> Vec<f64> {
         if count == 0 {
             return Vec::new();
         }
         let Some(prev_burst) = self.last_burst_ms else {
-            let start = (burst_now_ms - (count - 1) as f64 * self.est_dt_ms).max(0.0);
+            let floor = self
+                .last_emitted_ms
+                .map(|p| p + self.est_dt_ms)
+                .unwrap_or(0.0);
+            let start = (burst_now_ms - (count - 1) as f64 * self.est_dt_ms).max(floor);
             let out: Vec<f64> = (0..count).map(|i| start + i as f64 * self.est_dt_ms).collect();
             self.last_burst_ms = Some(burst_now_ms);
             self.last_emitted_ms = out.last().copied();
@@ -1528,15 +1629,63 @@ impl StreamPipeline {
         candidate
     }
 
+    fn apply_runtime_updates(&mut self, runtime: &RuntimeHandles) {
+        if runtime.timebase_dirty.swap(false, Ordering::SeqCst) {
+            let maybe_cfg = runtime.timebase_cfg.lock().ok().map(|g| g.clone());
+            if let Some(cfg) = maybe_cfg {
+                let mode_changed = self.timebase_mode != cfg.timebase_mode;
+                let ch_changed = self.timestamp_channel != cfg.timestamp_channel;
+                let nominal_hz = cfg.sample_rate_hz.max(1.0);
+                let nominal_dt_ms = (1000.0 / nominal_hz as f64).clamp(0.02, 1000.0);
+                self.timebase_mode = cfg.timebase_mode;
+                self.sample_rate_hz = nominal_hz;
+                self.timestamp_channel = cfg.timestamp_channel.min(MAX_STREAM_CHANNELS - 1);
+                self.effective_dt_ms = nominal_dt_ms;
+                self.dt_samples = 0;
+                self.host_pll.reconfigure(nominal_hz);
+                if self.timebase_mode == "fixed_rate" && mode_changed {
+                    if let Some(prev_t) = self.prev_frame_t_ms {
+                        self.fixed_time_ms = self.fixed_time_ms.max(prev_t + nominal_dt_ms);
+                    }
+                } else if self.timebase_mode == "channel" && (mode_changed || ch_changed) {
+                    self.last_raw_ch_ts = None;
+                    self.ch_ts_wrap_offset = 0.0;
+                    self.last_emitted_t_ms = self.prev_frame_t_ms;
+                }
+                self.analytics = ControlAnalytics::new(2000, 0.0);
+                self.cached_metrics = ControlMetrics::default();
+            }
+        }
+
+        if runtime.ch_dirty.swap(false, Ordering::SeqCst) {
+            self.analytics = ControlAnalytics::new(2000, 0.0);
+            self.cached_metrics = ControlMetrics::default();
+        }
+
+        if runtime.fft_dirty.swap(false, Ordering::SeqCst) {
+            if let Ok(cfg) = runtime.fft_cfg.lock() {
+                self.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
+            }
+        }
+
+        if runtime.derived_dirty.swap(false, Ordering::SeqCst) {
+            if let Ok(defs) = runtime.derived_cfg.lock() {
+                self.derived.set_defs(defs.clone());
+            }
+        }
+    }
+
     fn ingest_bytes(
         &mut self,
         bytes: &[u8],
         base_ms: f64,
-        ref_ch: usize,
-        act_ch: usize,
-        hex_capture: bool,
+        runtime: &RuntimeHandles,
         on_event: &Arc<dyn TelemetrySink>,
     ) {
+        self.apply_runtime_updates(runtime);
+        let (ref_ch, act_ch) = runtime.ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
+        let hex_capture = runtime.hex_cap.load(Ordering::Relaxed);
+
         self.bytes_in_window += bytes.len();
         self.mirror_tap.forward_raw(bytes);
         self.agent_state.push_raw_rx(bytes);
@@ -1679,29 +1828,10 @@ impl StreamPipeline {
 
     fn tick_and_flush(
         &mut self,
-        ch_dirty: &Arc<AtomicBool>,
-        fft_cfg: &Arc<Mutex<FftConfig>>,
-        fft_dirty: &Arc<AtomicBool>,
-        derived_cfg: &Arc<Mutex<Vec<DerivedChannelDef>>>,
-        derived_dirty: &Arc<AtomicBool>,
+        runtime: &RuntimeHandles,
         on_event: &Arc<dyn TelemetrySink>,
     ) {
-        if ch_dirty.swap(false, Ordering::SeqCst) {
-            self.analytics = ControlAnalytics::new(2000, 0.0);
-            self.cached_metrics = ControlMetrics::default();
-        }
-
-        if fft_dirty.swap(false, Ordering::SeqCst) {
-            if let Ok(cfg) = fft_cfg.lock() {
-                self.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
-            }
-        }
-
-        if derived_dirty.swap(false, Ordering::SeqCst) {
-            if let Ok(defs) = derived_cfg.lock() {
-                self.derived.set_defs(defs.clone());
-            }
-        }
+        self.apply_runtime_updates(runtime);
 
         if self.stats_timer.elapsed() >= Duration::from_millis(250) {
             let secs = self.stats_timer.elapsed().as_secs_f32().max(0.001);
@@ -1807,13 +1937,7 @@ fn run_mock_loop(
     mode: MockMode,
     config: ConnectConfig,
     stop_flag: Arc<AtomicBool>,
-    ch_cfg: Arc<Mutex<(usize, usize)>>,
-    ch_dirty: Arc<AtomicBool>,
-    fft_cfg: Arc<Mutex<FftConfig>>,
-    fft_dirty: Arc<AtomicBool>,
-    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
-    derived_dirty: Arc<AtomicBool>,
-    hex_cap: Arc<AtomicBool>,
+    runtime: RuntimeHandles,
     rec_tap: RecorderTap,
     mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
@@ -1821,7 +1945,7 @@ fn run_mock_loop(
 ) {
     let mut plant = MockPlant::new(mode);
     let mut pipeline = StreamPipeline::new(&config, 6, rec_tap, mirror_tap, agent_state);
-    if let Ok(cfg) = fft_cfg.lock() {
+    if let Ok(cfg) = runtime.fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
 
@@ -1841,15 +1965,13 @@ fn run_mock_loop(
     let start = Instant::now();
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let (ref_ch, act_ch) = ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
-        let hc = hex_cap.load(Ordering::Relaxed);
         let now = Instant::now();
         let mut steps = 0;
 
         while now >= next_tick && steps < 32 {
             let raw = plant.step_encoded();
             let base_ms = start.elapsed().as_secs_f64() * 1000.0;
-            pipeline.ingest_bytes(&raw, base_ms, ref_ch, act_ch, hc, &on_event);
+            pipeline.ingest_bytes(&raw, base_ms, &runtime, &on_event);
             next_tick += Duration::from_millis(1);
             steps += 1;
         }
@@ -1857,7 +1979,7 @@ fn run_mock_loop(
             next_tick = now;
         }
 
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
+        pipeline.tick_and_flush(&runtime, &on_event);
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -1868,20 +1990,14 @@ fn run_udp_loop(
     socket: Arc<UdpSocket>,
     last_peer: Arc<Mutex<Option<SocketAddr>>>,
     stop_flag: Arc<AtomicBool>,
-    ch_cfg: Arc<Mutex<(usize, usize)>>,
-    ch_dirty: Arc<AtomicBool>,
-    fft_cfg: Arc<Mutex<FftConfig>>,
-    fft_dirty: Arc<AtomicBool>,
-    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
-    derived_dirty: Arc<AtomicBool>,
-    hex_cap: Arc<AtomicBool>,
+    runtime: RuntimeHandles,
     rec_tap: RecorderTap,
     mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
-    if let Ok(cfg) = fft_cfg.lock() {
+    if let Ok(cfg) = runtime.fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
     let mut buf = vec![0u8; 65_536];
@@ -1893,9 +2009,6 @@ fn run_udp_loop(
     });
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let (ref_ch, act_ch) = ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
-        let hc = hex_cap.load(Ordering::Relaxed);
-
         match socket.recv_from(&mut buf) {
             Ok((n, peer)) if n > 0 => {
                 if let Ok(mut lp) = last_peer.lock() {
@@ -1910,9 +2023,9 @@ fn run_udp_loop(
                     let mut pkt = Vec::with_capacity(n + 1);
                     pkt.extend_from_slice(&buf[..n]);
                     pkt.push(b'\n');
-                    pipeline.ingest_bytes(&pkt, base_ms, ref_ch, act_ch, hc, &on_event);
+                    pipeline.ingest_bytes(&pkt, base_ms, &runtime, &on_event);
                 } else {
-                    pipeline.ingest_bytes(&buf[..n], base_ms, ref_ch, act_ch, hc, &on_event);
+                    pipeline.ingest_bytes(&buf[..n], base_ms, &runtime, &on_event);
                 }
             }
             Ok(_) => {}
@@ -1930,7 +2043,7 @@ fn run_udp_loop(
             }
         }
 
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
+        pipeline.tick_and_flush(&runtime, &on_event);
     }
 }
 
@@ -1940,20 +2053,14 @@ fn run_tcp_server_loop(
     listener: TcpListener,
     tx_slot: Arc<Mutex<Option<TcpStream>>>,
     stop_flag: Arc<AtomicBool>,
-    ch_cfg: Arc<Mutex<(usize, usize)>>,
-    ch_dirty: Arc<AtomicBool>,
-    fft_cfg: Arc<Mutex<FftConfig>>,
-    fft_dirty: Arc<AtomicBool>,
-    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
-    derived_dirty: Arc<AtomicBool>,
-    hex_cap: Arc<AtomicBool>,
+    runtime: RuntimeHandles,
     rec_tap: RecorderTap,
     mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
-    if let Ok(cfg) = fft_cfg.lock() {
+    if let Ok(cfg) = runtime.fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
     let mut buf = [0u8; 8192];
@@ -1980,8 +2087,6 @@ fn run_tcp_server_loop(
                 });
 
                 while !stop_flag.load(Ordering::Relaxed) {
-                    let (ref_ch, act_ch) = ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
-                    let hc = hex_cap.load(Ordering::Relaxed);
                     match stream.read(&mut buf) {
                         Ok(0) => {
                             let _ = on_event.send(TelemetryEvent::Log {
@@ -1992,7 +2097,7 @@ fn run_tcp_server_loop(
                         }
                         Ok(n) => {
                             let base_ms = start.elapsed().as_secs_f64() * 1000.0;
-                            pipeline.ingest_bytes(&buf[..n], base_ms, ref_ch, act_ch, hc, &on_event);
+                            pipeline.ingest_bytes(&buf[..n], base_ms, &runtime, &on_event);
                         }
                         Err(ref e)
                             if e.kind() == std::io::ErrorKind::WouldBlock
@@ -2005,7 +2110,7 @@ fn run_tcp_server_loop(
                             break;
                         }
                     }
-                    pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
+                    pipeline.tick_and_flush(&runtime, &on_event);
                 }
 
                 if let Ok(mut guard) = tx_slot.lock() {
@@ -2013,7 +2118,7 @@ fn run_tcp_server_loop(
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
+                pipeline.tick_and_flush(&runtime, &on_event);
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
@@ -2032,20 +2137,14 @@ fn run_tcp_client_loop(
     config: ConnectConfig,
     mut stream: TcpStream,
     stop_flag: Arc<AtomicBool>,
-    ch_cfg: Arc<Mutex<(usize, usize)>>,
-    ch_dirty: Arc<AtomicBool>,
-    fft_cfg: Arc<Mutex<FftConfig>>,
-    fft_dirty: Arc<AtomicBool>,
-    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
-    derived_dirty: Arc<AtomicBool>,
-    hex_cap: Arc<AtomicBool>,
+    runtime: RuntimeHandles,
     rec_tap: RecorderTap,
     mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
-    if let Ok(cfg) = fft_cfg.lock() {
+    if let Ok(cfg) = runtime.fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
     let mut buf = [0u8; 8192];
@@ -2057,8 +2156,6 @@ fn run_tcp_client_loop(
     });
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let (ref_ch, act_ch) = ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
-        let hc = hex_cap.load(Ordering::Relaxed);
         match stream.read(&mut buf) {
             Ok(0) => {
                 pipeline.agent_state.on_disconnect();
@@ -2069,7 +2166,7 @@ fn run_tcp_client_loop(
             }
             Ok(n) => {
                 let base_ms = start.elapsed().as_secs_f64() * 1000.0;
-                pipeline.ingest_bytes(&buf[..n], base_ms, ref_ch, act_ch, hc, &on_event);
+                pipeline.ingest_bytes(&buf[..n], base_ms, &runtime, &on_event);
             }
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -2082,7 +2179,7 @@ fn run_tcp_client_loop(
                 break;
             }
         }
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
+        pipeline.tick_and_flush(&runtime, &on_event);
     }
 }
 
@@ -2094,20 +2191,14 @@ fn run_serial_loop(
     cmd_rx: Receiver<SerialIoCmd>,
     ready: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    ch_cfg: Arc<Mutex<(usize, usize)>>,
-    ch_dirty: Arc<AtomicBool>,
-    fft_cfg: Arc<Mutex<FftConfig>>,
-    fft_dirty: Arc<AtomicBool>,
-    derived_cfg: Arc<Mutex<Vec<DerivedChannelDef>>>,
-    derived_dirty: Arc<AtomicBool>,
-    hex_cap: Arc<AtomicBool>,
+    runtime: RuntimeHandles,
     rec_tap: RecorderTap,
     mirror_tap: UdpMirrorTap,
     agent_state: Arc<AgentSharedState>,
     on_event: Arc<dyn TelemetrySink>,
 ) {
     let mut pipeline = StreamPipeline::new(&config, 1, rec_tap, mirror_tap, agent_state);
-    if let Ok(cfg) = fft_cfg.lock() {
+    if let Ok(cfg) = runtime.fft_cfg.lock() {
         pipeline.fft.configure(cfg.enabled, cfg.channel, cfg.window_size);
     }
     let mut read_buf = [0u8; 4096];
@@ -2168,14 +2259,12 @@ fn run_serial_loop(
         }
 
         if disconnect_reason.is_none() {
-            let (ref_ch, act_ch) = ch_cfg.lock().map(|g| *g).unwrap_or((0, 1));
-            let hc = hex_cap.load(Ordering::Relaxed);
             if let Some(p) = port.as_mut() {
                 match p.read(&mut read_buf) {
                     Ok(n) if n > 0 => {
                         zero_reads = 0;
                         let base_ms = start.elapsed().as_secs_f64() * 1000.0;
-                        pipeline.ingest_bytes(&read_buf[..n], base_ms, ref_ch, act_ch, hc, &on_event);
+                        pipeline.ingest_bytes(&read_buf[..n], base_ms, &runtime, &on_event);
                     }
                     Ok(_) => {
                         zero_reads = zero_reads.saturating_add(1);
@@ -2257,7 +2346,7 @@ fn run_serial_loop(
             }
         }
 
-        pipeline.tick_and_flush(&ch_dirty, &fft_cfg, &fft_dirty, &derived_cfg, &derived_dirty, &on_event);
+        pipeline.tick_and_flush(&runtime, &on_event);
     }
 
     ready.store(false, Ordering::Release);
@@ -2575,5 +2664,111 @@ mod tests {
         let st2 = mgr.get_session_state();
         assert!(!st2.connected);
         assert!(st2.active_periodic_ids.is_empty());
+    }
+
+    #[test]
+    fn hot_timebase_and_metrics_sync_updates_pipeline_and_agent_state() {
+        let cfg = ConnectConfig {
+            source_kind: "mock".into(),
+            endpoint: "MOCK://demo-6ch-1khz".into(),
+            baud_rate: 921600,
+            data_bits: 8,
+            parity: "none".into(),
+            stop_bits: 1,
+            flow_control: "none".into(),
+            protocol: StreamProtocol::JustFloat,
+            timebase_mode: "fixed_rate".into(),
+            sample_rate_hz: 50.0,
+            timestamp_channel: 0,
+            auto_reconnect: false,
+            regex_pattern: None,
+            struct_schema: None,
+            echo_parsed_lines: false,
+            derived_channels: Vec::new(),
+            dtr: None,
+            rts: None,
+        };
+        let agent_state = Arc::new(AgentSharedState::default());
+        let mut p = StreamPipeline::new(
+            &cfg,
+            5,
+            RecorderTap::default(),
+            UdpMirrorTap::default(),
+            agent_state.clone(),
+        );
+        let runtime = RuntimeHandles {
+            ch_cfg: Arc::new(Mutex::new((0, 1))),
+            ch_dirty: Arc::new(AtomicBool::new(false)),
+            fft_cfg: Arc::new(Mutex::new(FftConfig::default())),
+            fft_dirty: Arc::new(AtomicBool::new(false)),
+            derived_cfg: Arc::new(Mutex::new(Vec::new())),
+            derived_dirty: Arc::new(AtomicBool::new(false)),
+            timebase_cfg: Arc::new(Mutex::new(TimebaseConfig {
+                timebase_mode: "fixed_rate".into(),
+                sample_rate_hz: 50.0,
+                timestamp_channel: 0,
+            })),
+            timebase_dirty: Arc::new(AtomicBool::new(false)),
+            hex_cap: Arc::new(AtomicBool::new(false)),
+        };
+        let sink: Arc<dyn TelemetrySink> = Arc::new(NoopSink);
+
+        // Old frame pair: ch0=10, ch1=10 (err=0), ch2=2, ch4=5 (err=-3 if misbound)
+        let pkt = encode_justfloat(&[10.0, 10.0, 2.0, 0.0, 5.0]);
+        for _ in 0..3 {
+            p.ingest_bytes(&pkt, 0.0, &runtime, &sink);
+        }
+        assert_eq!(p.batch_t.len(), 3);
+        assert!((p.batch_t[1] - p.batch_t[0] - 20.0).abs() < 1e-6);
+        assert!((p.batch_t[2] - p.batch_t[1] - 20.0).abs() < 1e-6);
+        assert!(p.analytics.metrics().current_err.abs() < 1e-5);
+
+        // Hot-switch to 200 Hz (5 ms step) and rebind metrics to (2, 4)
+        {
+            let mut tb = runtime.timebase_cfg.lock().unwrap();
+            tb.sample_rate_hz = 200.0;
+        }
+        runtime.timebase_dirty.store(true, Ordering::SeqCst);
+        *runtime.ch_cfg.lock().unwrap() = (2, 4);
+        runtime.ch_dirty.store(true, Ordering::SeqCst);
+
+        let pkt2 = encode_justfloat(&[10.0, 10.0, 2.0, 0.0, 5.0]);
+        for _ in 0..3 {
+            p.ingest_bytes(&pkt2, 0.0, &runtime, &sink);
+        }
+        assert_eq!(p.batch_t.len(), 6);
+        assert!(p.batch_t[3] > p.batch_t[2], "timestamp must stay strictly monotonic");
+        assert!((p.batch_t[4] - p.batch_t[3] - 5.0).abs() < 1e-6);
+        assert!((p.batch_t[5] - p.batch_t[4] - 5.0).abs() < 1e-6);
+        assert!((p.analytics.metrics().current_err - (-3.0)).abs() < 1e-5);
+
+        // Verify SessionManager updates agent_state nominalSampleRateHz and resets ring metrics
+        let mgr = SessionManager::default();
+        mgr.agent_state.on_connect(ConnectionSnapshot {
+            connected: true,
+            source_kind: "mock".into(),
+            endpoint: "MOCK://demo-6ch-1khz".into(),
+            protocol: "just_float".into(),
+            sample_rate_hz: 50.0,
+            timebase_mode: "fixed_rate".into(),
+            ..ConnectionSnapshot::default()
+        });
+        mgr.agent_state.push_batch(
+            &[0.0],
+            &[vec![1.0]],
+            1,
+            ControlMetrics {
+                current_err: 9.5,
+                ..ControlMetrics::default()
+            },
+            50.0,
+            0,
+            100.0,
+        );
+        mgr.set_timebase_config(Some("fixed_rate".into()), Some(200.0), Some(1))
+            .unwrap();
+        let snap = mgr.agent_state.get_status_json(RecordingStatus::default());
+        assert_eq!(snap["nominalSampleRateHz"], 200.0);
+        assert_eq!(snap["metrics"]["currentErr"], 0.0);
     }
 }

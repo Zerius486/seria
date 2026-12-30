@@ -26,6 +26,7 @@ import {
   setFftConfig,
   setHexCapture,
   setMetricsChannels,
+  setTimebaseConfigBackend,
   startPeriodicTx,
   startRecording,
   stopPeriodicTx,
@@ -1457,6 +1458,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     set(partial);
     saveWorkspace(get());
     syncAgentWorkspaceNow(get());
+    if (
+      isTauriRuntime() &&
+      (partial.timebaseMode !== undefined ||
+        partial.sampleRateHz !== undefined ||
+        partial.timestampChannel !== undefined)
+    ) {
+      void setTimebaseConfigBackend({
+        timebaseMode: partial.timebaseMode,
+        sampleRateHz: partial.sampleRateHz,
+        timestampChannel: partial.timestampChannel,
+      }).catch((err) => get().pushLog("ERR", String(err)));
+      if (get().connected) {
+        set({ metrics: EMPTY_METRICS });
+      }
+    }
   },
 
   toggleDtr: async () => {
@@ -2439,60 +2455,124 @@ export const useAppStore = create<AppState>((set, get) => ({
         nextActiveTabId = "tab_main";
       }
       const activeTab = nextTabs.find((t) => t.id === nextActiveTabId) ?? nextTabs[0];
+      const prev = get();
+      const prevStructJson = JSON.stringify(prev.structSchema);
 
       set({
-        locale: parsed.locale ?? get().locale,
-        theme: parsed.theme ?? get().theme,
-        sourceKind: parsed.sourceKind ?? get().sourceKind,
-        protocol: parsed.protocol ?? get().protocol,
-        networkEndpoint: parsed.networkEndpoint ?? get().networkEndpoint,
-        baudRate: parsed.baudRate ?? get().baudRate,
-        dataBits: parsed.dataBits ?? get().dataBits,
-        parity: parsed.parity ?? get().parity,
-        stopBits: parsed.stopBits ?? get().stopBits,
-        flowControl: parsed.flowControl ?? get().flowControl,
-        timebaseMode: parsed.timebaseMode ?? get().timebaseMode,
-        sampleRateHz: parsed.sampleRateHz ?? get().sampleRateHz,
-        timestampChannel: parsed.timestampChannel ?? get().timestampChannel,
-        autoReconnect: parsed.autoReconnect ?? get().autoReconnect,
-        regexPattern: parsed.regexPattern ?? get().regexPattern,
-        structSchema: parsed.structSchema ?? get().structSchema,
-        echoParsedLines: parsed.echoParsedLines ?? get().echoParsedLines,
+        locale: parsed.locale ?? prev.locale,
+        theme: parsed.theme ?? prev.theme,
+        sourceKind: parsed.sourceKind ?? prev.sourceKind,
+        protocol: parsed.protocol ?? prev.protocol,
+        networkEndpoint: parsed.networkEndpoint ?? prev.networkEndpoint,
+        baudRate: parsed.baudRate ?? prev.baudRate,
+        dataBits: parsed.dataBits ?? prev.dataBits,
+        parity: parsed.parity ?? prev.parity,
+        stopBits: parsed.stopBits ?? prev.stopBits,
+        flowControl: parsed.flowControl ?? prev.flowControl,
+        timebaseMode: parsed.timebaseMode ?? prev.timebaseMode,
+        sampleRateHz: parsed.sampleRateHz ?? prev.sampleRateHz,
+        timestampChannel: parsed.timestampChannel ?? prev.timestampChannel,
+        autoReconnect: parsed.autoReconnect ?? prev.autoReconnect,
+        regexPattern: parsed.regexPattern ?? prev.regexPattern,
+        structSchema: parsed.structSchema ?? prev.structSchema,
+        echoParsedLines: parsed.echoParsedLines ?? prev.echoParsedLines,
         channelAliases: mergedAliases,
         channelUnits: mergedUnits,
         derivedChannels: derived,
         scopeBindings: syncScopeBindingsFromWidgets(nextWidgets),
-        metricsRefChannel: parsed.metricsRefChannel ?? get().metricsRefChannel,
+        metricsRefChannel: parsed.metricsRefChannel ?? prev.metricsRefChannel,
         metricsActualChannel:
-          parsed.metricsActualChannel ?? get().metricsActualChannel,
-        fftChannel: parsed.fftChannel ?? get().fftChannel,
-        fftWindowSize: parsed.fftWindowSize ?? get().fftWindowSize,
-        attitudeBinding: parsed.attitudeBinding ?? get().attitudeBinding,
-        estopPayload: parsed.estopPayload ?? get().estopPayload,
-        estopMode: parsed.estopMode ?? get().estopMode,
+          parsed.metricsActualChannel ?? prev.metricsActualChannel,
+        fftChannel: parsed.fftChannel ?? prev.fftChannel,
+        fftWindowSize: parsed.fftWindowSize ?? prev.fftWindowSize,
+        attitudeBinding: parsed.attitudeBinding ?? prev.attitudeBinding,
+        estopPayload: parsed.estopPayload ?? prev.estopPayload,
+        estopMode: parsed.estopMode ?? prev.estopMode,
         agentBridgeConfig: mergedBridge,
         udpMirrorConfig: parsed.udpMirrorConfig
           ? { ...DEFAULT_UDP_MIRROR_CONFIG, ...parsed.udpMirrorConfig }
-          : get().udpMirrorConfig,
+          : prev.udpMirrorConfig,
         tabs: nextTabs,
         activeTabId: nextActiveTabId,
         widgets: nextWidgets,
         activePreset: activeTab.preset,
         layout: activeTab.layout.map((x) => ({ ...x })),
-        customSliders: parsed.customSliders ?? get().customSliders,
-        quickCommands: incomingButtons ?? get().quickCommands,
+        customSliders: parsed.customSliders ?? prev.customSliders,
+        quickCommands: incomingButtons ?? prev.quickCommands,
         parameterPresets: incomingPresets,
-        loadedConfigPath: sourcePath !== undefined ? sourcePath : get().loadedConfigPath,
+        loadedConfigPath: sourcePath !== undefined ? sourcePath : prev.loadedConfigPath,
       });
-      saveWorkspace(get());
-      void get().initAgentBridge();
+      const next = get();
+      saveWorkspace(next);
+      void next.initAgentBridge();
+
+      const metricsChanged =
+        prev.metricsRefChannel !== next.metricsRefChannel ||
+        prev.metricsActualChannel !== next.metricsActualChannel;
+      const timebaseChanged =
+        prev.timebaseMode !== next.timebaseMode ||
+        prev.sampleRateHz !== next.sampleRateHz ||
+        prev.timestampChannel !== next.timestampChannel;
+      const transportChanged =
+        prev.sourceKind !== next.sourceKind ||
+        prev.protocol !== next.protocol ||
+        prev.baudRate !== next.baudRate ||
+        prev.dataBits !== next.dataBits ||
+        prev.parity !== next.parity ||
+        prev.stopBits !== next.stopBits ||
+        prev.flowControl !== next.flowControl ||
+        prev.networkEndpoint !== next.networkEndpoint ||
+        prev.regexPattern !== next.regexPattern ||
+        prevStructJson !== JSON.stringify(next.structSchema);
+
+      if (isTauriRuntime()) {
+        void setMetricsChannels(next.metricsRefChannel, next.metricsActualChannel).catch(
+          (err) => get().pushLog("ERR", String(err))
+        );
+        void setDerivedChannels(next.derivedChannels).catch((err) =>
+          get().pushLog("ERR", String(err))
+        );
+        void setFftConfig(
+          next.layout.some((item) => item.i === "fft"),
+          next.fftChannel,
+          next.fftWindowSize
+        ).catch((err) => get().pushLog("ERR", String(err)));
+        void setTimebaseConfigBackend({
+          timebaseMode: next.timebaseMode,
+          sampleRateHz: next.sampleRateHz,
+          timestampChannel: next.timestampChannel,
+        }).catch((err) => get().pushLog("ERR", String(err)));
+      }
+
+      if (prev.connected && (metricsChanged || timebaseChanged)) {
+        set({ metrics: EMPTY_METRICS });
+        get().pushLog(
+          "INFO",
+          `已热同步指标与时基至后端 (CH${next.metricsRefChannel} -> CH${next.metricsActualChannel}, ${next.sampleRateHz} Hz)`
+        );
+      }
+
       get().pushLog("OK", "Workspace profile imported");
+      const reconnectHint =
+        prev.connected && transportChanged
+          ? "连接或协议参数已变更，需断开重连后生效"
+          : undefined;
+      if (reconnectHint) {
+        get().pushLog("INFO", reconnectHint);
+      }
       if (policyDowngraded) {
         get().pushToast(
           "info",
           "工程配置已导入（安全降级）",
-          "已将导入配置中的自动下发策略降级为确认模式，并保留本机录包目录"
+          [
+            "已将导入配置中的自动下发策略降级为确认模式，并保留本机录包目录",
+            reconnectHint,
+          ]
+            .filter(Boolean)
+            .join("；")
         );
+      } else if (reconnectHint) {
+        get().pushToast("info", "工程配置已导入", reconnectHint);
       } else {
         get().pushToast("success", "工程配置已导入");
       }

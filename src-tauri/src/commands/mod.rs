@@ -63,6 +63,16 @@ pub fn set_metrics_channels(
 }
 
 #[tauri::command]
+pub fn set_timebase_config(
+    timebase_mode: Option<String>,
+    sample_rate_hz: Option<f32>,
+    timestamp_channel: Option<usize>,
+    state: State<'_, Arc<SessionManager>>,
+) -> Result<(), AppError> {
+    state.set_timebase_config(timebase_mode, sample_rate_hz, timestamp_channel)
+}
+
+#[tauri::command]
 pub fn set_fft_config(
     enabled: bool,
     channel: usize,

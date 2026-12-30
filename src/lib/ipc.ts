@@ -56,6 +56,18 @@ export async function setMetricsChannels(
   });
 }
 
+export async function setTimebaseConfigBackend(params: {
+  timebaseMode?: string;
+  sampleRateHz?: number;
+  timestampChannel?: number;
+}): Promise<void> {
+  await invoke("set_timebase_config", {
+    timebaseMode: params.timebaseMode ?? null,
+    sampleRateHz: params.sampleRateHz ?? null,
+    timestampChannel: params.timestampChannel ?? null,
+  });
+}
+
 export async function setFftConfig(
   enabled: boolean,
   channel: number,

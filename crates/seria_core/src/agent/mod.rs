@@ -24,9 +24,13 @@ mod tests {
     use crate::UiEventEmitter;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    type TimebaseUpdate = (Option<String>, Option<f32>, Option<usize>);
+
     struct DummyHost {
         state: Arc<AgentSharedState>,
         sent: Mutex<Vec<String>>,
+        metrics_updates: Mutex<Vec<(Option<usize>, Option<usize>)>>,
+        timebase_updates: Mutex<Vec<TimebaseUpdate>>,
     }
 
     impl DummyHost {
@@ -34,6 +38,8 @@ mod tests {
             Self {
                 state: Arc::new(AgentSharedState::default()),
                 sent: Mutex::new(Vec::new()),
+                metrics_updates: Mutex::new(Vec::new()),
+                timebase_updates: Mutex::new(Vec::new()),
             }
         }
     }
@@ -62,6 +68,29 @@ mod tests {
             _checksum: ChecksumKind,
         ) -> Result<(), AppError> {
             self.sent.lock().unwrap().push(payload);
+            Ok(())
+        }
+        fn set_metrics_channels_optional(
+            &self,
+            ref_channel: Option<usize>,
+            actual_channel: Option<usize>,
+        ) -> Result<(), AppError> {
+            self.metrics_updates
+                .lock()
+                .unwrap()
+                .push((ref_channel, actual_channel));
+            Ok(())
+        }
+        fn set_timebase_config(
+            &self,
+            timebase_mode: Option<String>,
+            sample_rate_hz: Option<f32>,
+            timestamp_channel: Option<usize>,
+        ) -> Result<(), AppError> {
+            self.timebase_updates
+                .lock()
+                .unwrap()
+                .push((timebase_mode, sample_rate_hz, timestamp_channel));
             Ok(())
         }
         fn ui_emitter(&self) -> Option<Arc<dyn UiEventEmitter>> {
@@ -655,5 +684,37 @@ mod tests {
         let body: Value =
             serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["fitsSingleScreen"], true);
+    }
+
+    #[test]
+    fn rpc_load_config_syncs_metrics_and_timebase_before_ui_event() {
+        let host = DummyHost::new();
+        seed_connected_state(&host.state);
+        let stop = AtomicBool::new(false);
+
+        let res = dispatch_rpc_method(
+            "seria_load_config",
+            &json!({
+                "configJson": r#"{
+                    "metricsRefChannel": 2,
+                    "metricsActualChannel": 4,
+                    "timebaseMode": "fixed_rate",
+                    "sampleRateHz": 200,
+                    "timestampChannel": 1
+                }"#
+            }),
+            &host,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(
+            host.metrics_updates.lock().unwrap().as_slice(),
+            &[(Some(2), Some(4))]
+        );
+        assert_eq!(
+            host.timebase_updates.lock().unwrap().as_slice(),
+            &[(Some("fixed_rate".to_string()), Some(200.0), Some(1))]
+        );
     }
 }

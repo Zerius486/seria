@@ -257,8 +257,25 @@ export function ControlsWidget() {
 
   const [toggleStates, setToggleStates] = useState<Record<string, boolean>>({});
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const confirmTimerRef = useRef<number | null>(null);
   const macroAbortRef = useRef<number>(0);
   const heldMomentaryRef = useRef<QuickCommandDef | null>(null);
+
+  const clearConfirmState = () => {
+    if (confirmTimerRef.current !== null) {
+      window.clearTimeout(confirmTimerRef.current);
+      confirmTimerRef.current = null;
+    }
+    setConfirmingId(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+      }
+    };
+  }, []);
 
   const releaseHeldMomentary = () => {
     const held = heldMomentaryRef.current;
@@ -320,18 +337,25 @@ export function ControlsWidget() {
       macroAbortRef.current += 1;
       releaseHeldMomentary();
       setToggleStates({});
-      setConfirmingId(null);
+      clearConfirmState();
       setJoy({ x: 0, y: 0 });
     }
   }, [estopSeq]);
 
   const executeDeckButton = async (cmd: QuickCommandDef, skipConfirm = false) => {
-    if (cmd.confirm && !skipConfirm) {
+    const isRunningPeriodic = !!activePeriodicLoops[cmd.id];
+    if (cmd.confirm && !skipConfirm && !isRunningPeriodic && confirmingId !== cmd.id) {
+      if (confirmTimerRef.current !== null) {
+        window.clearTimeout(confirmTimerRef.current);
+      }
       setConfirmingId(cmd.id);
-      window.setTimeout(() => setConfirmingId((cur) => (cur === cmd.id ? null : cur)), 3000);
+      confirmTimerRef.current = window.setTimeout(() => {
+        confirmTimerRef.current = null;
+        setConfirmingId((cur) => (cur === cmd.id ? null : cur));
+      }, 3000);
       return;
     }
-    setConfirmingId(null);
+    clearConfirmState();
     if (cmd.autoSplitSegment) {
       splitSegmentNow(cmd.autoSplitSegment, `button: ${cmd.name}`, "button");
     }
@@ -368,6 +392,7 @@ export function ControlsWidget() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
       const parts: string[] = [];
@@ -714,7 +739,7 @@ export function ControlsWidget() {
                           {cmd.intervalMs > 0 && kind === "trigger" && (
                             <button
                               type="button"
-                              onClick={() => void togglePeriodicCommand(cmd)}
+                              onClick={() => void executeDeckButton(cmd)}
                               title="启停定时循环"
                               className="px-1.5 border-l border-[var(--border-subtle)] flex items-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                             >

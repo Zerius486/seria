@@ -512,6 +512,25 @@ impl AgentSharedState {
         }
     }
 
+    pub fn update_timebase(&self, timebase_mode: Option<&str>, sample_rate_hz: Option<f32>) {
+        if let Ok(mut ring) = self.ring.write() {
+            if let Some(mode) = timebase_mode {
+                ring.connection.timebase_mode = mode.to_string();
+            }
+            if let Some(hz) = sample_rate_hz {
+                if hz.is_finite() && hz >= 1.0 {
+                    ring.connection.sample_rate_hz = hz;
+                }
+            }
+        }
+    }
+
+    pub fn reset_metrics(&self) {
+        if let Ok(mut ring) = self.ring.write() {
+            ring.metrics = ControlMetrics::default();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn push_batch(
         &self,

@@ -49,6 +49,7 @@ pub fn run() {
             commands::connect_port,
             commands::disconnect_port,
             commands::set_metrics_channels,
+            commands::set_timebase_config,
             commands::set_fft_config,
             commands::set_derived_channels,
             commands::set_hex_capture,
